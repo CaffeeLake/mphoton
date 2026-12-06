@@ -31,7 +31,35 @@ Nothing trained or measured yet. Design decided, see README "Interpretation".
   vision tower (`limit_mm_per_prompt={"image":0,"video":0}, skip_mm_profiling=True`);
   reasons in `../transformers/model_loading.py:1475-1516`.
 
-## 2. Traps
+## 2. Incident 2026-12-06 20:03-20:09: OOM killer
+
+Loading Inkling-2-Mini through `transformers` (bf16, dequantised experts) peaks
+at **67 GiB** (`caching_allocator_warmup` pre-allocates the 49 GiB bf16 model
+size, then the tensors are loaded on top). Three such runs in a row got the
+kernel OOM killer to kill, besides my processes, the user's `sglang::scheduler`
+(auto-restarted), a `VLLM::EngineCore` + `python3 capability.py` of the user's
+(**not** restarted) and the desktop session (pipewire/dbus). `journalctl -k`
+has the list. Rule now: **never let the resident footprint of this project
+exceed ~40 GiB**, check `MemAvailable` before loading, and prefer the packed
+loader below.
+
+Fix: `photon/inkling_jit.py` keeps the experts packed (NVFP4 codes + fp8 block
+scales, MXFP8 for layers 20-23; 14.6 GiB total), dequantises per layer per
+forward with a Triton kernel (20 ms for a 1.36 GB gate_up, ~1.3 s per model
+forward incl. the 3 loop passes) and disables the allocator warm-up. Numbers:
+load 36 s, resident 17.6 GiB, load peak 18.3 GiB, training peak with 128
+windows x 20 tokens 30.5 GiB. Dequantised weights match transformers' own
+`Inkling2LoopDequantizeExperts` bit-exactly (NVFP4) / to 4.7e-5 (MXFP8).
+
+Throughput of the frozen LLM on PHOTON windows (128 windows x 20 tokens, HF
+eager + grouped_mm): forward 360 tok/s, forward+backward (w.r.t. the input
+embeddings, activation checkpointing) **114 tok/s**. The HF implementation is
+memory-bandwidth-bound on fp32 elementwise ops (GB10: ~273 GB/s); batch size
+does not help. Streaming (KV cache) vs parallel logits differ by up to 1.06
+(bf16 MoE routing noise; batch-of-2 vs batch-of-1 differs by 1.24 as well);
+argmax agrees.
+
+## 3. Traps
 
 - (from the sibling repo) `apply_chat_template(..., return_tensors="pt")` needs
   `return_dict=True`; `reasoning_effort=0.0` shortens but does not remove the
