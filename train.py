@@ -1,0 +1,206 @@
+"""Train the PHOTON hierarchy (encoders, chunkers, converters, upper decoders).
+
+Scratch backbone (everything trainable, small) or frozen Inkling-2-Mini as the
+token decoder. Example:
+
+  .venv/bin/python train.py --backbone inkling --out runs/ink16x4 --chunks 16,4 --prefix 4,4 \
+      --dim 1024 --layers 4 --batch 4 --seq-len 2048 --window-fraction 0.25 --steps 2000
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+from photon.backbone import ScratchBackbone
+from photon.config import PhotonConfig, TransformerConfig
+from photon.data import PackedDataset, collate
+from photon.model import PhotonModel
+
+MODEL_ID = "../Inkling-2-Mini-Uncensored-V1"
+
+
+def mem_available_gib() -> float:
+    m = re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())
+    return int(m.group(1)) / 2**20
+
+
+def make_config(args, backbone_dim: int, enc_dim: int, vocab: int) -> PhotonConfig:
+    chunks = [int(c) for c in args.chunks.split(",")]
+    prefix = [int(r) for r in args.prefix.split(",")]
+    L = len(chunks)
+    tf = lambda: TransformerConfig(dim=args.dim, n_layers=args.layers, n_heads=args.dim // 128)
+    cfg = PhotonConfig(chunk_sizes=chunks, prefix_lens=prefix, dims=[enc_dim] + [args.dim] * L,
+                       encoder=[tf() for _ in range(L)], decoder=[tf() for _ in range(L - 1)],
+                       decoder_dim=backbone_dim, alpha=args.alpha, vocab_size=vocab,
+                       token_decoder=TransformerConfig(dim=backbone_dim, n_layers=args.tok_layers,
+                                                       n_heads=max(1, backbone_dim // 64)))
+    cfg.validate()
+    return cfg
+
+
+def build(args):
+    if args.backbone == "scratch":
+        enc_dim, dec_dim, vocab = args.scratch_enc_dim, args.scratch_dim, 201024
+        cfg = make_config(args, dec_dim, enc_dim, vocab)
+        backbone = ScratchBackbone(cfg, cfg.token_decoder)
+    else:
+        from photon.inkling_hf import InklingHFBackbone
+        backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=True)
+        cfg = make_config(args, backbone.dim, backbone.enc_dim, backbone.vocab_size)
+    model = PhotonModel(cfg, backbone)
+    return cfg, model
+
+
+def trainable_state(model: PhotonModel) -> dict:
+    return {k: v for k, v in model.state_dict().items() if not k.startswith("backbone.")
+            or model.backbone.trainable}
+
+
+@torch.no_grad()
+def evaluate(model, loaders, device, max_batches):
+    model.eval()
+    res = {}
+    for name, dl in loaders.items():
+        tok, rec, n = 0.0, 0.0, 0
+        for i, batch in enumerate(dl):
+            if i >= max_batches:
+                break
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+                out = model(batch.to(device))
+            tok += out.token_loss.item(); rec += out.rec_loss.item(); n += 1
+        if n:
+            res[name] = {"token_loss": tok / n, "ppl": math.exp(tok / n), "rec_loss": rec / n}
+    model.train()
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backbone", choices=["scratch", "inkling"], default="inkling")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--chunks", default="16,4")
+    ap.add_argument("--prefix", default="4,4")
+    ap.add_argument("--dim", type=int, default=1024)
+    ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument("--tok-layers", type=int, default=4, help="scratch token decoder layers")
+    ap.add_argument("--scratch-dim", type=int, default=512)
+    ap.add_argument("--scratch-enc-dim", type=int, default=256)
+    ap.add_argument("--alpha", type=float, default=0.3)
+    ap.add_argument("--seq-len", type=int, default=2048)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--window-fraction", type=float, default=0.25)
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--min-lr", type=float, default=3e-5)
+    ap.add_argument("--warmup", type=int, default=100)
+    ap.add_argument("--decay-frac", type=float, default=0.3)
+    ap.add_argument("--wd", type=float, default=0.1)
+    ap.add_argument("--clip", type=float, default=1.0)
+    ap.add_argument("--train", default="train_en,train_ja")
+    ap.add_argument("--val", default="val_en,val_ja,wikitext")
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--eval-batches", type=int, default=2)
+    ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--log-every", type=int, default=5)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--mem-floor", type=float, default=6.0, help="GiB of MemAvailable below which we wait")
+    args = ap.parse_args()
+
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(args.seed)
+    cfg, model = build(args)
+    model.to(device) if args.backbone == "scratch" else None
+    if args.backbone == "inkling":
+        for n, p in model.named_parameters():
+            if not n.startswith("backbone."):
+                p.data = p.data.to(device)
+    cfg.save(out / "config.json")
+    (out / "args.json").write_text(json.dumps(vars(args), indent=2))
+    params = [p for n, p in model.named_parameters() if p.requires_grad]
+    n_params = sum(p.numel() for p in params)
+    print(f"trainable params: {n_params/1e6:.1f}M  meta-context {cfg.meta_context}  MemAvailable {mem_available_gib():.1f} GiB", flush=True)
+
+    decay = [p for p in params if p.dim() >= 2]
+    no_decay = [p for p in params if p.dim() < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.wd}, {"params": no_decay, "weight_decay": 0.0}],
+                            lr=args.lr, betas=(0.9, 0.95))
+    step = 0
+    ck = out / "last.pt"
+    if args.resume and ck.exists():
+        state = torch.load(ck, map_location=device)
+        model.load_state_dict(state["model"], strict=False)
+        opt.load_state_dict(state["opt"])
+        step = state["step"]
+        print(f"resumed at step {step}")
+
+    train_ds = PackedDataset(args.train.split(","), args.seq_len, cfg.meta_context, seed=args.seed)
+    dl = DataLoader(train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate, drop_last=True,
+                    num_workers=1, generator=torch.Generator().manual_seed(args.seed + step))
+    val_loaders = {n: DataLoader(PackedDataset([n], args.seq_len, cfg.meta_context), batch_size=args.batch,
+                                 collate_fn=collate) for n in args.val.split(",") if n}
+
+    def lr_at(s):
+        # warmup -> constant -> cosine decay over the last `decay_frac` of the run (WSD-style, so a
+        # resumed run with a larger --steps simply extends the constant phase)
+        if s < args.warmup:
+            return args.lr * (s + 1) / args.warmup
+        start = int(args.steps * (1 - args.decay_frac))
+        if s < start:
+            return args.lr
+        t = (s - start) / max(1, args.steps - start)
+        return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + math.cos(math.pi * min(1.0, t)))
+
+    log = open(out / "log.jsonl", "a")
+    model.train()
+    gen = torch.Generator().manual_seed(args.seed + step)
+    t_last = time.time()
+    it = iter(dl)
+    while step < args.steps:
+        while mem_available_gib() < args.mem_floor:
+            print(f"MemAvailable {mem_available_gib():.1f} GiB < floor; waiting", flush=True); time.sleep(30)
+        try:
+            batch = next(it)
+        except StopIteration:
+            it = iter(dl); batch = next(it)
+        batch = batch.to(device)
+        for g in opt.param_groups:
+            g["lr"] = lr_at(step)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
+            res = model(batch, window_fraction=args.window_fraction, generator=gen)
+        res.loss.backward()
+        gnorm = torch.nn.utils.clip_grad_norm_(params, args.clip)
+        opt.step(); opt.zero_grad(set_to_none=True)
+        step += 1
+        if step % args.log_every == 0 or step == 1:
+            dt = time.time() - t_last; t_last = time.time()
+            rec = {f"rec{l}": v.item() for l, v in res.rec_per_level.items()}
+            entry = {"step": step, "loss": res.loss.item(), "token_loss": res.token_loss.item(),
+                     "rec_loss": res.rec_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
+                     "sec_per_step": dt / (args.log_every if step > 1 else 1),
+                     "mem_avail_gib": mem_available_gib(),
+                     "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0}
+            print(json.dumps(entry), flush=True); log.write(json.dumps(entry) + "\n"); log.flush()
+        if step % args.eval_every == 0 or step == args.steps:
+            ev = evaluate(model, val_loaders, device, args.eval_batches)
+            entry = {"step": step, "eval": ev}
+            print(json.dumps(entry), flush=True); log.write(json.dumps(entry) + "\n"); log.flush()
+        if step % args.save_every == 0 or step == args.steps:
+            torch.save({"model": trainable_state(model), "opt": opt.state_dict(), "step": step,
+                        "config": cfg.to_dict()}, ck)
+    print("done", flush=True)
+
+
+if __name__ == "__main__":
+    main()

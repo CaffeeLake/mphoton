@@ -4,29 +4,29 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 
 ## 1. Core implementation (scratch backbone)
 
-- [~] `photon/config.py`, `photon/layers.py` (RMSNorm, RoPE, GQA SDPA attention,
+- [x] `photon/config.py`, `photon/layers.py` (RMSNorm, RoPE, GQA SDPA attention,
   SwiGLU, `CausalTransformer` with an explicit per-layer KV cache).
-- [ ] `photon/modules.py`: `Chunker` (concat + linear), `ContextEncoder`,
+- [x] `photon/modules.py`: `Chunker` (concat + linear), `ContextEncoder`,
   `Converter` (1 vector -> `R_l` vectors), `LocalDecoder` (prefix + units,
   bounded causal attention, chunk-parallel).
-- [ ] `photon/model.py` training forward: `L_token + alpha * L_rec`.
-- [ ] `photon/model.py` generation: hierarchical prefill, `HierGen`, `RecGen`.
-- [ ] `tests/`: shapes; causality (perturbing token `t` does not change logits
+- [x] `photon/model.py` training forward: `L_token + alpha * L_rec`.
+- [x] `photon/model.py` generation: hierarchical prefill, `HierGen`, `RecGen`.
+- [x] `tests/` (15 tests): shapes; causality (perturbing token `t` does not change logits
   `< t`); teacher-forced logits == HierGen step logits on the same prefix;
   RecGen == HierGen when `X̂ == X` is forced; cache length accounting.
 
 ## 2. Inkling-2-Mini backbone
 
-- [ ] `photon/inkling.py`: wrap the frozen HF text model. Embedding =
+- [x] `photon/inkling_hf.py` (+ `inkling_jit.py` packed experts): wrap the frozen HF text model. Embedding =
   `embed_tokens` (normed), token decoder = all 24 layers (+loop) driven with
   `inputs_embeds` on the local window `[U; tokens of chunk]`, head =
   `final_input`/`norm`/`lm_head`/softcap. The converter output must be a
   valid *input embedding* for the LLM (it is prepended to the chunk as
   `R_1` soft-prompt vectors), so `D_0 = 2304`.
-- [ ] Decide what `X^(0)` is for the encoder: the embedding (paper) vs a
+- [x] (embedding chosen) Decide what `X^(0)` is for the encoder: the embedding (paper) vs a
   mid-layer hidden state of the LLM. Start with the embedding (cheap; the
   encoder is trained from scratch anyway).
-- [ ] Memory plan: bf16 model ~52 GiB; the local decoder runs on
+- [x] Memory plan (see HANDOVER 2): bf16 model ~52 GiB; the local decoder runs on
   `(B * M_1)` windows of length `R_1 + C_1`, so activations are tiny; training
   with the frozen LLM requires backprop *through* it to reach the converter
   (activations for 24 layers x 3 passes over short windows — fine with
@@ -34,10 +34,10 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 
 ## 3. Data / training
 
-- [ ] `data.py`: a few hundred MB of English+Japanese text (wikitext-103 +
+- [x] `data.py` (fineweb-edu 24M + fineweb-2 ja 16M tokens, val sets, wikitext test): a few hundred MB of English+Japanese text (wikitext-103 +
   a slice of `HuggingFaceFW/fineweb` / `fineweb-2` if network allows; else
   local text), tokenised with the Inkling tokenizer, packed to `T = 2048`.
-- [ ] `train.py`: AdamW, cosine schedule, bf16 autocast, grad-ckpt option,
+- [x] `train.py` (first run done: HANDOVER 3): AdamW, cosine schedule, bf16 autocast, grad-ckpt option,
   logs `L_token`, `L_rec` per level, PPL. Scratch model first (sanity), then
   Inkling backbone (train only encoder/converter/upper decoder, LLM frozen).
 

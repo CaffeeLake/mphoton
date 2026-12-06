@@ -59,7 +59,29 @@ does not help. Streaming (KV cache) vs parallel logits differ by up to 1.06
 (bf16 MoE routing noise; batch-of-2 vs batch-of-1 differs by 1.24 as well);
 argmax agrees.
 
-## 3. Traps
+## 3. Training run `runs/ink16x4` (2026-12-06 23:00 - 12-07 04:05)
+
+Frozen Inkling-2-Mini as G^(1); L=2, C=(16,4), R=(4,4), D_1=D_2=1024,
+F^(1),F^(2),G^(2) 4 layers each (209.8M trainable), alpha=0.3, seq 2048,
+batch 4, window_fraction 0.25 (the LLM sees 1/4 of the token windows per
+step), AdamW 3e-4, 1200 steps = 9.8M tokens through the hierarchy. 14.3 s/step,
+CUDA peak 39.1 GiB.
+
+Held-out PPL (2 batches x 4 x 2048 tokens each):
+
+| step | val_en | val_ja | wikitext | rec loss (cos dist, level 2) |
+|---|---|---|---|---|
+| 100 | 56.6 | 32.0 | 115.7 | 0.031 |
+| 600 | 46.1 | 27.4 | 93.3 | 0.023 |
+| 1200 | **40.0** | **24.2** | **80.4** | 0.0061 |
+
+Still falling at the end; no plateau. The vanilla-model baseline on the same
+batches is in section 4 (fill in). Token loss at step 1 was 4.57 (the frozen
+LLM alone with random prefixes already "works" inside a 16-token window), so
+the numbers above measure how much of the long-range context the hierarchy
+hands back to the LLM.
+
+## 4. Traps
 
 - (from the sibling repo) `apply_chat_template(..., return_tensors="pt")` needs
   `return_dict=True`; `reasoning_effort=0.0` shortens but does not remove the

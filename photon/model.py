@@ -169,12 +169,19 @@ class PhotonModel(nn.Module):
         return inp.view(B * M, R + C, -1)
 
     # --------------------------------------------------------------- training
-    def forward(self, input_ids: torch.Tensor, return_logits: bool = False) -> PhotonOutput:
+    def forward(self, input_ids: torch.Tensor, return_logits: bool = False,
+                window_fraction: float = 1.0, generator: torch.Generator | None = None) -> PhotonOutput:
         """Teacher-forced forward over (B, T) tokens, T a multiple of prod(C).
 
-        Predicts tokens 1..T-1 from the hierarchy (token 0 of each chunk is
-        predicted from the converter prefix; token 0 of the sequence from the
-        start latents, which the loss includes).
+        Every token is predicted from the hierarchy (the first token of each
+        chunk from the converter prefix; the first token of the sequence from
+        the start latents; the loss includes them all).
+
+        ``window_fraction < 1`` runs the token decoder on a random subset of the
+        level-1 windows only (the hierarchy above is still computed for the
+        whole sequence). This trades token-loss coverage for throughput when
+        the token decoder is an expensive frozen LLM; ``return_logits`` then
+        requires ``window_fraction == 1``.
         """
         cfg = self.cfg
         B, T = input_ids.shape
@@ -195,11 +202,19 @@ class PhotonModel(nn.Module):
         cond1 = self.shifted_cond(1, Xhat[1] if self.L > 1 else X[1])
         emb_dec = self.backbone.decoder_embed(input_ids)
         windows = self.token_windows(cond1, emb_dec)                        # (B*M1, R1+C1, dim)
-        hidden = self.backbone.decode(windows)
         R1, C1 = self.R(1), self.C(1)
+        targets = input_ids.view(-1, C1)                                    # (B*M1, C1)
+        if window_fraction < 1.0:
+            assert not return_logits
+            n_keep = max(1, int(round(windows.shape[0] * window_fraction)))
+            keep = torch.randperm(windows.shape[0], generator=generator, device="cpu")[:n_keep].to(windows.device)
+            windows, targets = windows[keep], targets[keep]
+        hidden = self.backbone.decode(windows)
         pred = hidden[:, R1 - 1: R1 + C1 - 1, :]                            # predicts the C1 chunk tokens
-        logits = self.backbone.logits(pred.reshape(B, T, -1))               # (B, T, V) fp32
-        token_loss = F.cross_entropy(logits.view(B * T, -1), input_ids.view(-1))
+        logits = self.backbone.logits(pred)                                 # (N, C1, V) fp32
+        token_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+        if return_logits:
+            logits = logits.view(B, T, -1)
         rec_loss = sum(rec.values()) if rec else logits.new_zeros(())
         loss = token_loss + cfg.alpha * rec_loss
         return PhotonOutput(loss=loss, token_loss=token_loss, rec_loss=rec_loss, rec_per_level=rec,
