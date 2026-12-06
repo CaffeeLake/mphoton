@@ -19,6 +19,12 @@
 
 ## Conventions
 
+- **Every long-running script prints progress and an ETA** (user request):
+  `photon/progress.py` (`Progress`) writes `[12/400 3.0% | 14.2 s/it | elapsed 2m50s | eta 1h32m | done ~04:05]`
+  lines to the log at every log interval. Training additionally logs `eta` /
+  `eta_clock` in `log.jsonl`. Use it in train.py, eval.py, bench.py and any
+  new script; a log without an ETA is a bug.
+
 - Keep the four docs current: `README.md` (what/how), `PLANS.md` (plan + status
   per item), `HANDOVER.md` (results, numbers, traps — a later measurement voids an
   earlier one), `AGENTS.md` (this file).

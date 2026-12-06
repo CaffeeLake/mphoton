@@ -1,0 +1,157 @@
+"""Inkling-2-Mini through vLLM (NVFP4 kept packed) as the PHOTON token level.
+
+Inference only. The engine lives in this process (``VLLM_ENABLE_V1_MULTIPROCESSING=0``)
+so the embedding table is reachable and the Inkling2 ``enable_prompt_embeds``
+refusal can be patched out. Each token chunk is one vLLM request in *mixed*
+prompt mode: ``R_1`` converter rows as ``prompt_embeds`` (``is_token_ids=False``)
+followed by the already-known tokens of the chunk as ids; the engine then decodes
+``n_new`` tokens. Many sequences = many requests in one ``generate`` call.
+
+Prefix caching is disabled: cached blocks are keyed by token ids and the
+placeholder ids under the embedding rows would alias.
+
+``logits``/``decode_step`` are not available; drive the model with
+``PhotonModel.generate(..., chunked=True)``.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+
+import torch
+
+from .backbone import Backbone, Sampler
+
+
+def mem_available_gib() -> float:
+    m = re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read())
+    return int(m.group(1)) / 2**20
+
+
+def _patch_prompt_embeds_refusal():
+    from vllm.models.inkling2.nvidia import model as m
+
+    cls = m.Inkling2ForConditionalGeneration
+    if getattr(cls, "_photon_patched", False):
+        return
+    orig = cls.__init__
+
+    def __init__(self, *, vllm_config, prefix=""):
+        mc = vllm_config.model_config
+        flag = mc.enable_prompt_embeds
+        mc.enable_prompt_embeds = False      # the check is the only consumer during __init__
+        try:
+            orig(self, vllm_config=vllm_config, prefix=prefix)
+        finally:
+            mc.enable_prompt_embeds = flag
+
+    cls.__init__ = __init__
+    cls._photon_patched = True
+
+
+def reach_model(llm):
+    for path in ("engine_core.engine_core.model_executor.driver_worker.model_runner.model",
+                 "engine_core.model_executor.driver_worker.model_runner.model",
+                 "model_executor.driver_worker.model_runner.model"):
+        node = llm.llm_engine
+        try:
+            for part in path.split("."):
+                node = getattr(node, part)
+            return node
+        except AttributeError:
+            continue
+    raise RuntimeError("cannot find vLLM's model object; print dir(llm.llm_engine)")
+
+
+class InklingVLLMBackbone(Backbone):
+    trainable = False
+
+    def __init__(self, model_id: str = "../Inkling-2-Mini-Uncensored-V1", max_model_len: int = 4096,
+                 gpu_memory_utilization: float | None = None, max_num_seqs: int = 64,
+                 kv_headroom_gib: float = 6.0, enforce_eager: bool = False):
+        super().__init__()
+        os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        _patch_prompt_embeds_refusal()
+        from vllm import LLM, SamplingParams
+
+        if gpu_memory_utilization is None:
+            # fraction of *total* memory vLLM may hold: weights (~20 GiB) + KV + headroom, bounded by
+            # what is available right now (MemAvailable is the honest figure on this unified machine)
+            total = torch.cuda.get_device_properties(0).total_memory / 2**30
+            want = 20 + kv_headroom_gib
+            avail = mem_available_gib() - 4
+            gpu_memory_utilization = max(0.15, min(want, avail) / total)
+        self.llm = LLM(model=model_id, trust_remote_code=True, max_model_len=max_model_len,
+                       gpu_memory_utilization=gpu_memory_utilization, max_num_seqs=max_num_seqs,
+                       attention_backend="TRITON_ATTN", limit_mm_per_prompt={"image": 0, "video": 0},
+                       skip_mm_profiling=True, enable_prompt_embeds=True, enable_prefix_caching=False,
+                       enforce_eager=enforce_eager)
+        self.SamplingParams = SamplingParams
+        self.model = reach_model(self.llm)
+        self.text = self.model.model
+        self.dim = self.text.embed_tokens.weight.shape[1]
+        self.enc_dim = self.dim
+        self.vocab_size = self.llm.llm_engine.model_config.hf_config.text_config.vocab_size
+        self.model_dtype = self.text.embed_tokens.weight.dtype
+        self.temperature = 0.0
+        self.kv_cfg = self.llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_config
+
+    # -- embeddings ---------------------------------------------------------
+    @torch.no_grad()
+    def encoder_embed(self, ids):
+        shape = ids.shape
+        return self.text.embed_input_ids(ids.reshape(-1).to(self.text.embed_tokens.weight.device)).view(*shape, -1)
+
+    decoder_embed = encoder_embed
+
+    def decoder_embed_scale(self):
+        return self.text.embed_norm.weight.detach().float().cpu()
+
+    # -- chunk generation ---------------------------------------------------
+    def sampling(self, n_new: int):
+        return self.SamplingParams(max_tokens=n_new, min_tokens=n_new, ignore_eos=True,
+                                   temperature=self.temperature, skip_special_tokens=False, detokenize=False)
+
+    @torch.no_grad()
+    def generate_chunk(self, prefix: torch.Tensor, known: torch.Tensor, n_new: int,
+                       sampler: Sampler | None = None) -> torch.Tensor:
+        B, R, _ = prefix.shape
+        r = known.shape[1]
+        prefix = prefix.to(self.model_dtype).cpu()
+        known = known.cpu().tolist()
+        reqs = []
+        for b in range(B):
+            embeds = prefix[b]
+            if r:
+                embeds = torch.cat([embeds, torch.zeros(r, self.dim, dtype=prefix.dtype)], 0)
+            reqs.append({"prompt_embeds": embeds, "prompt_token_ids": [0] * R + known[b],
+                         "is_token_ids": [False] * R + [True] * r})
+        outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False)
+        ids = [list(o.outputs[0].token_ids)[:n_new] for o in outs]
+        assert all(len(x) == n_new for x in ids), [len(x) for x in ids]
+        return torch.tensor(ids, dtype=torch.long)
+
+    @torch.no_grad()
+    def generate_vanilla(self, prompt_ids: torch.Tensor, n_new: int) -> torch.Tensor:
+        reqs = [{"prompt_token_ids": row} for row in prompt_ids.cpu().tolist()]
+        outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False)
+        return torch.tensor([list(o.outputs[0].token_ids)[:n_new] for o in outs], dtype=torch.long)
+
+    # -- memory accounting --------------------------------------------------
+    def kv_groups(self):
+        """[(group block_size, bytes per block across the group's layers, n_layers, sliding_window)]."""
+        out = []
+        for g in self.kv_cfg.kv_cache_groups:
+            spec = next(iter(g.distinct_specs))
+            out.append((g.block_size, g.page_size_bytes, len(g.layer_names), getattr(spec, "sliding_window", None)))
+        return out
+
+    def kv_bytes_for_sequence(self, n_tokens: int) -> int:
+        """KV bytes vLLM allocates for one sequence of ``n_tokens`` (blocks are whole; sliding-window
+        groups keep at most ``window`` tokens)."""
+        total = 0
+        for block, page, _, window in self.kv_groups():
+            kept = n_tokens if window is None else min(n_tokens, window + block)
+            total += -(-kept // block) * page
+        return total

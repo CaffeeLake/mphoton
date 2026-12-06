@@ -25,6 +25,7 @@ from photon.backbone import ScratchBackbone
 from photon.config import PhotonConfig, TransformerConfig
 from photon.data import PackedDataset, collate
 from photon.model import PhotonModel
+from photon.progress import Progress
 
 MODEL_ID = "../Inkling-2-Mini-Uncensored-V1"
 
@@ -163,6 +164,7 @@ def main():
         return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1 + math.cos(math.pi * min(1.0, t)))
 
     log = open(out / "log.jsonl", "a")
+    prog = Progress(args.steps, label="train", start_done=step)
     model.train()
     gen = torch.Generator().manual_seed(args.seed + step)
     t_last = time.time()
@@ -183,6 +185,7 @@ def main():
         gnorm = torch.nn.utils.clip_grad_norm_(params, args.clip)
         opt.step(); opt.zero_grad(set_to_none=True)
         step += 1
+        prog.update(step)
         if step % args.log_every == 0 or step == 1:
             dt = time.time() - t_last; t_last = time.time()
             rec = {f"rec{l}": v.item() for l, v in res.rec_per_level.items()}
@@ -190,7 +193,9 @@ def main():
                      "rec_loss": res.rec_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
                      "sec_per_step": dt / (args.log_every if step > 1 else 1),
                      "mem_avail_gib": mem_available_gib(),
-                     "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0}
+                     "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0,
+                     **prog.fields()}
+            print(prog.line(), flush=True)
             print(json.dumps(entry), flush=True); log.write(json.dumps(entry) + "\n"); log.flush()
         if step % args.eval_every == 0 or step == args.steps:
             ev = evaluate(model, val_loaders, device, args.eval_batches)
