@@ -30,6 +30,7 @@
   earlier one), `AGENTS.md` (this file).
 - Commit freely, small commits, message in imperative mood.
 - Tests: `.venv/bin/python -m pytest tests -q` (CPU, tiny config, < 1 min).
+- Never `pkill -f <pattern>` with a pattern that appears in your own shell command line (it kills the shell and everything after it); kill by pid.
 - Never use `model.generate` of HF for the PHOTON path; the local decoder is
   driven through `inputs_embeds` + an explicit `DynamicCache`.
 - Chunk-size invariants: sequence length used for training must be divisible by

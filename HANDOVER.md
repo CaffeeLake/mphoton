@@ -96,8 +96,16 @@ end, chat format): vanilla 3/3 (564 / 2100 / 8244 tokens), PHOTON 0/3 in both
 modes - the answer ignores the prompt entirely. At 9.8M training tokens the
 hierarchy carries a topic prior, not content. Not a RecGen-vs-HierGen effect.
 
-Continuation: `train2.log`, `--resume --steps 4000` (WSD schedule extends the
-constant-LR phase; cosine over the last 30%).
+Continuation `train2.log` (`--resume --steps 4000`, constant lr 3e-4 from step
+1200): train token loss flat at 3.16-3.37 per 100-step mean (per-step sd
+0.12-0.23, so single values of 3.6 are noise, not a trend), eval PPL flat at
+40.0 / 41.0 / 40.3 (steps 1200 / 1400 / 1600); gnorm creeping 0.42 -> 0.57
+(max 0.96). The drop from PPL 47 -> 40 at steps 500-1200 coincided with the
+cosine decay to 3e-5; at 3e-4 the run sits in the noise floor of its tiny
+2048-token LLM batch. Decision 07:35: killed at step 1740, resumed from the
+step-1700 checkpoint (kept as `step1700.pt`) with `--steps 2600` so the 30%
+cosine decay starts at step 1820 instead of 2800 (`train3.log`, ~3.5 h instead
+of ~9 h); the GPU time goes to the compression-ratio comparison instead.
 
 ### 3a. Batch / optimizer assessment (asked 2026-12-07)
 
@@ -161,7 +169,6 @@ Caveat: these are efficiency numbers of a model whose quality is far below
 vanilla (section 3). They show the mechanics work and where the time goes; they
 do not show a Pareto improvement.
 
-## 5. Traps
 ## 5. Traps
 
 - (from the sibling repo) `apply_chat_template(..., return_tensors="pt")` needs
