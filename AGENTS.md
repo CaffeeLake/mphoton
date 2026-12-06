@@ -29,6 +29,21 @@
 - Chunk-size invariants: sequence length used for training must be divisible by
   `prod(C_l)`; `data.py` pads/truncates to guarantee it.
 
+## Backbones: when to use which
+
+- **transformers (bf16, ~52 GiB)**: training and any path that needs gradients
+  (`photon/inkling_hf.py`). Backprop goes *through* the frozen LLM to reach the
+  converter, so the LLM must be an autograd-able `nn.Module`.
+- **vLLM (NVFP4 packed, ~20 GiB)**: inference benchmarks and the vanilla
+  baseline (`photon/inkling_vllm.py`). In-process engine
+  (`VLLM_ENABLE_V1_MULTIPROCESSING=0`), `enable_prompt_embeds=True` with the
+  Inkling2 `raise` patched out, `attention_backend="TRITON_ATTN"`, no vision
+  tower. Reference for engine knobs: `../transformers/capture_with_vllm.py`,
+  `../transformers/model_loading.py` (`vllm_utilization`, `build_max_memory`,
+  unified-memory handling). `chips.py` there is unmaintained; do not copy it.
+- Never have the transformers copy and the vLLM copy of the LLM resident at the
+  same time (52 + 20 + 32 neighbour > what is allocatable).
+
 ## Where things are
 
 - Paper text (HTML dump) lives in the opencode tool-output cache, not in the repo;

@@ -1,0 +1,132 @@
+import math
+
+import pytest
+import torch
+
+from photon.backbone import ScratchBackbone, greedy
+from photon.config import tiny_config
+from photon.model import PhotonModel
+
+
+def make(L=2, seed=0):
+    torch.manual_seed(seed)
+    cfg = tiny_config(L=L)
+    bb = ScratchBackbone(cfg, cfg.token_decoder)
+    return cfg, PhotonModel(cfg, bb).eval()
+
+
+@pytest.mark.parametrize("L", [1, 2, 3])
+def test_forward_shapes_and_loss(L):
+    cfg, model = make(L)
+    T = cfg.meta_context * 3
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    out = model(ids, return_logits=True)
+    assert out.logits.shape == (2, T, cfg.vocab_size)
+    assert torch.isfinite(out.loss)
+    assert set(out.rec_per_level) == set(range(2, L + 1))
+    # a random model predicts ~uniform: loss ~ log V
+    assert abs(out.token_loss.item() - math.log(cfg.vocab_size)) < 1.0
+
+
+def test_causality():
+    """Logit for token t must not depend on tokens >= t."""
+    cfg, model = make(2)
+    T = cfg.meta_context * 3
+    ids = torch.randint(0, cfg.vocab_size, (1, T))
+    base = model(ids, return_logits=True).logits[0]
+    for t in [1, 5, 6, 7, 11, 12, 13, T - 1]:
+        ids2 = ids.clone()
+        ids2[0, t] = (ids2[0, t] + 1) % cfg.vocab_size
+        lg = model(ids2, return_logits=True).logits[0]
+        assert torch.allclose(base[:t], lg[:t], atol=1e-5), f"future token {t} leaked"
+        # the prediction *of* token t (made at position t) may legitimately differ
+        # from t+1 on; token t itself is predicted from the past so it must match too
+        assert torch.allclose(base[t], lg[t], atol=1e-5)
+        # and it should actually change afterwards somewhere (sanity: model is not degenerate)
+        assert not torch.allclose(base[t + 1:], lg[t + 1:], atol=1e-5) if t + 1 < T else True
+
+
+@pytest.mark.parametrize("L", [1, 2, 3])
+@pytest.mark.parametrize("mode", ["rec", "hier"])
+def test_generation_matches_teacher_forcing(L, mode):
+    """Greedy step-by-step logits must equal the teacher-forced logits on the
+    same sequence (prefix of arbitrary length, remainder streamed)."""
+    cfg, model = make(L)
+    T = cfg.meta_context * 3
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    tf = model(ids, return_logits=True).logits
+    for P in [1, cfg.chunk_sizes[0], cfg.chunk_sizes[0] + 1, cfg.meta_context, cfg.meta_context + 2, T - 1]:
+        # logits[:, t] is the prediction OF token t; after consuming P tokens we predict token P
+        state, logits = model.prefill(ids[:, :P], mode)
+        assert torch.allclose(logits, tf[:, P], atol=1e-4), f"P={P} prefill"
+        for t in range(P, T - 1):
+            logits = model.step(state, ids[:, t])
+            assert torch.allclose(logits, tf[:, t + 1], atol=1e-4), f"P={P} t={t} {mode}"
+
+
+def test_rec_equals_hier_when_consistent():
+    """If the decoder reconstructions equal the encoder states, RecGen == HierGen."""
+    cfg, model = make(2)
+    T = cfg.meta_context * 2
+    ids = torch.randint(0, cfg.vocab_size, (1, T))
+    # force consistency: monkeypatch G^(2) to emit F^(1)'s outputs -> not expressible in
+    # general; instead check the two modes only differ via the top-level input:
+    s_rec, l_rec = model.prefill(ids[:, :1], "rec")
+    s_hier, l_hier = model.prefill(ids[:, :1], "hier")
+    assert torch.allclose(l_rec, l_hier)
+    # until the first top-level boundary they must agree exactly
+    for t in range(1, cfg.meta_context):
+        a = model.step(s_rec, ids[:, t])
+        b = model.step(s_hier, ids[:, t])
+        assert torch.allclose(a, b, atol=1e-5)
+    # at the boundary the top-level input differs (Xhat vs X); the difference reaches the
+    # token level once the next token chunk closes and G^(2) emits a new Xhat^(1)
+    C1 = cfg.chunk_sizes[0]
+    for t in range(cfg.meta_context, cfg.meta_context + C1 - 1):
+        a = model.step(s_rec, ids[:, t])
+        b = model.step(s_hier, ids[:, t])
+        assert torch.allclose(a, b, atol=1e-5)
+    a = model.step(s_rec, ids[:, cfg.meta_context + C1 - 1])
+    b = model.step(s_hier, ids[:, cfg.meta_context + C1 - 1])
+    assert (a - b).abs().max() > 1e-6   # tiny random model: differences are small but present
+
+
+def test_generate_chunked_equals_stepwise():
+    cfg, model = make(2)
+    prompt = torch.randint(0, cfg.vocab_size, (2, 5))
+    a = model.generate(prompt, 17, mode="rec", chunked=True)
+    b = model.generate(prompt, 17, mode="rec", chunked=False)
+    assert a.shape == (2, 17)
+    assert torch.equal(a, b)
+
+
+def test_cache_sizes_bounded():
+    cfg, model = make(2)
+    prompt = torch.randint(0, cfg.vocab_size, (1, 7))
+    state, logits = model.prefill(prompt, "rec")
+    C1, C2 = cfg.chunk_sizes
+    for t in range(60):
+        logits = model.step(state, greedy(logits))
+        # token cache never exceeds R1 + C1 positions
+        assert state.tok_cache.seq_len <= cfg.prefix_lens[0] + C1
+        assert state.dec_caches[2].seq_len <= cfg.prefix_lens[1] + C2
+    total = 7 + 60
+    assert state.enc_caches[2].seq_len == total // (C1 * C2)
+    assert 1 not in state.enc_caches   # rec mode drops the lower encoder cache
+
+
+def test_hier_keeps_lower_cache():
+    cfg, model = make(2)
+    prompt = torch.randint(0, cfg.vocab_size, (1, 7))
+    state, logits = model.prefill(prompt, "hier")
+    for t in range(30):
+        logits = model.step(state, greedy(logits))
+    assert state.enc_caches[1].seq_len == (7 + 30) // cfg.chunk_sizes[0]
+
+
+def test_config_roundtrip(tmp_path):
+    cfg = tiny_config()
+    cfg.save(tmp_path / "c.json")
+    from photon.config import PhotonConfig
+    cfg2 = PhotonConfig.load(tmp_path / "c.json")
+    assert cfg2.to_dict() == cfg.to_dict()
