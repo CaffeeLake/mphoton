@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+runs/
+data/cache/
+*.pt
+*.safetensors
+.pytest_cache/
