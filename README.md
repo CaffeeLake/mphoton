@@ -35,17 +35,35 @@ Training loss: next-token CE + `α` · cosine distance between `X̂^(l-1)` and `
 
 ```
 photon/
-  config.py      PhotonConfig / LevelConfig / TransformerConfig
-  layers.py      RMSNorm, RoPE, GQA attention (SDPA), SwiGLU, CausalTransformer + KVCache
-  modules.py     Chunker, ContextEncoder, Converter, LocalDecoder
-  backbone.py    Backbone protocol + ScratchBackbone (paper-style embed / token decoder / head)
-  inkling.py     InklingBackbone: frozen Inkling-2-Mini as embed / token decoder / head
-  model.py       PhotonModel: training forward, prefill, HierGen / RecGen generation
-  data.py        tokenised packed text dataset
-  train.py       training loop
-  bench.py       KV memory + throughput benchmark (vanilla vs HierGen vs RecGen)
-tests/           pytest unit tests on a tiny scratch model (CPU)
+  config.py        PhotonConfig / TransformerConfig
+  layers.py        RMSNorm, RoPE, GQA attention (SDPA), SwiGLU, CausalTransformer + KVCache
+  modules.py       Chunker C^(l), Converter U^(l)
+  backbone.py      Backbone protocol + ScratchBackbone (paper-style embed / token decoder / head)
+  inkling_hf.py    frozen Inkling-2-Mini via transformers (training; gradients flow through it)
+  inkling_jit.py   keeps the NVFP4/MXFP8 experts packed in transformers, Triton dequant per forward
+  inkling_vllm.py  frozen Inkling-2-Mini via vLLM (inference; NVFP4 packed, prompt_embeds)
+  model.py         PhotonModel: training forward, prefill, HierGen / RecGen generation
+  data.py          tokenised packed text (fineweb-edu en + fineweb-2 ja, wikitext)
+  progress.py      progress bar + ETA lines for every long-running script
+train.py           training loop (WSD schedule, resume)
+eval.py            PPL vs vanilla, greedy samples, needle-in-haystack
+bench.py           KV memory + throughput (PF / DE) vanilla vs HierGen vs RecGen
+scripts/           smoke / profiling scripts
+tests/             pytest unit tests on a tiny scratch model (CPU)
 ```
+
+## Quick start
+
+```
+.venv/bin/python -m pytest tests -q                       # 15 tests, CPU
+.venv/bin/python scripts/build_data.py                    # ~40M train tokens -> data/cache
+.venv/bin/python train.py --backbone inkling --out runs/ink16x4 --chunks 16,4 --prefix 4,4 \
+    --dim 1024 --layers 4 --batch 4 --seq-len 2048 --window-fraction 0.25 --steps 1200
+.venv/bin/python eval.py  --run runs/ink16x4 --ppl --gen --needle
+.venv/bin/python bench.py --run runs/ink16x4 --batch 8 --regimes pf,de
+```
+
+All of these print `[... 12/400 3.0% | 14.2 s/it | eta 1h32m | done ~04:05]` lines.
 
 ## Interpretation (decisions that the paper leaves open)
 
@@ -76,6 +94,14 @@ tests/           pytest unit tests on a tiny scratch model (CPU)
    the remainder at each level populates the currently-open chunk and generation
    continues from there. Prefill is identical for both decoding modes.
 
-## Status
+## Status (2026-12-07)
 
-See `PLANS.md` for the plan and `HANDOVER.md` for measured results and traps.
+- Core + both backbones implemented; unit tests pass (teacher-forced logits ==
+  streamed logits for HierGen and RecGen; causality; cache bounds).
+- First converted-LLM run (`runs/ink16x4`, C=(16,4), 1200 steps / 9.8M tokens):
+  PPL 40 (en) / 24 (ja) vs vanilla 9.2 / 8.1; fluent but content-blind
+  (needle 0/3). Training continues to 4000 steps.
+- Inference (vLLM, batch 8): PF 2048/128 — 2.4x throughput, 7.2x less KV, 17x
+  TPM vs vanilla; DE 128/2048 — 1.25x throughput (per-chunk engine overhead).
+
+Numbers, traps and incidents: `HANDOVER.md`. Plan: `PLANS.md`.
