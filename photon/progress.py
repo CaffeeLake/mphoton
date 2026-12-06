@@ -42,7 +42,10 @@ class Progress:
         pct = 100.0 * self.done / max(1, self.total)
         bar_n = int(pct / 5)
         bar = "#" * bar_n + "-" * (20 - bar_n)
-        return (f"[{self.label}{' ' if self.label else ''}{bar} {self.done}/{self.total} {pct:.1f}% | "
+        resumed = ""
+        if self.start_done:
+            resumed = f" (this session {self.done - self.start_done}/{self.total - self.start_done})"
+        return (f"[{self.label}{' ' if self.label else ''}{bar} {self.done}/{self.total} {pct:.1f}%{resumed} | "
                 f"{self.rate():.2f} s/it | elapsed {fmt_dur(time.time() - self.t0)} | "
                 f"eta {fmt_dur(self.eta_sec())} | done ~{self.eta_clock()}]")
 
