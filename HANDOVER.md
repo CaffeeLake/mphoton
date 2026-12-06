@@ -99,6 +99,35 @@ hierarchy carries a topic prior, not content. Not a RecGen-vs-HierGen effect.
 Continuation: `train2.log`, `--resume --steps 4000` (WSD schedule extends the
 constant-LR phase; cosine over the last 30%).
 
+### 3a. Batch / optimizer assessment (asked 2026-12-07)
+
+Measured on `log.jsonl`: token-loss step-to-step sd 0.13-0.20 at lr 3e-4,
+gnorm 0.35-0.50 (clip 1.0 never engages after warm-up), no spikes; loss keeps
+falling after the LR went back from 3e-5 to 3e-4 on resume. So the step is
+stable; the limiter is **tokens through the frozen LLM**: 128 windows x 20 tok
+per step at ~180 tok/s = ~14 s of the 14.3 s step, the hierarchy itself is
+negligible.
+
+- Batch 4 x 2048 (8192 tokens through the hierarchy, 2048 through the LLM via
+  `window_fraction 0.25`) is far below the critical batch size of a 210M model,
+  i.e. in the regime where loss per *token* is independent of batch size, so a
+  larger batch would not buy sample efficiency, only fewer updates. Gradient
+  accumulation (`--grad-accum`, added, default 1) therefore does not help here;
+  it is for memory-bound setups only.
+- A free improvement: `--batch 8 --window-fraction 0.125` doubles the data the
+  encoder/chunker/G^(2) and the rec loss see per step at the same LLM cost and
+  memory (the LLM window count is what sets the 39 GiB peak). The token loss -
+  the only gradient that reaches U^(1) - stays at 2048 tokens/step either way.
+  Not applied to the running job (would mix configs mid-run); use for the next run.
+- AdamW (0.9, 0.95), wd 0.1, lr 3e-4, warm-up 50, WSD (constant + cosine over
+  the last 30%): standard for a from-scratch 200M transformer at this token
+  count (the paper: Adam 3e-4, warm-up 3000, batch 256 x 2048 - a 130x larger
+  batch, which is why our warm-up is short). WSD was chosen so `--resume
+  --steps N` extends the run without re-warming. At ~30M tokens total every
+  token is seen once, so wd and schedule shape are second-order; Muon-style
+  optimizers could give ~1.3x per-token efficiency on the matrices but are not
+  worth the risk until the architecture question (compression ratio) is settled.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

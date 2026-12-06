@@ -53,7 +53,7 @@ class InklingHFBackbone(Backbone):
         self.model_dtype = dtype
         self.checkpointing = activation_checkpointing
         if activation_checkpointing:
-            self.text.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            self.text.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
 
     # -- embeddings ---------------------------------------------------------
     def encoder_embed(self, ids):

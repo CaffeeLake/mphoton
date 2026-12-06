@@ -99,6 +99,7 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.3)
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")
     ap.add_argument("--window-fraction", type=float, default=0.25)
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--lr", type=float, default=3e-4)
@@ -169,6 +170,7 @@ def main():
     gen = torch.Generator().manual_seed(args.seed + step)
     t_last = time.time()
     it = iter(dl)
+    micro = 0
     while step < args.steps:
         while mem_available_gib() < args.mem_floor:
             print(f"MemAvailable {mem_available_gib():.1f} GiB < floor; waiting", flush=True); time.sleep(30)
@@ -181,7 +183,11 @@ def main():
             g["lr"] = lr_at(step)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
             res = model(batch, window_fraction=args.window_fraction, generator=gen)
-        res.loss.backward()
+        (res.loss / args.grad_accum).backward()
+        micro += 1
+        if micro < args.grad_accum:
+            continue
+        micro = 0
         gnorm = torch.nn.utils.clip_grad_norm_(params, args.clip)
         opt.step(); opt.zero_grad(set_to_none=True)
         step += 1
