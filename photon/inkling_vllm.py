@@ -118,6 +118,7 @@ class InklingVLLMBackbone(Backbone):
                        sampler: Sampler | None = None) -> torch.Tensor:
         B, R, _ = prefix.shape
         r = known.shape[1]
+        device = known.device
         prefix = prefix.to(self.model_dtype).cpu()
         known = known.cpu().tolist()
         reqs = []
@@ -130,7 +131,7 @@ class InklingVLLMBackbone(Backbone):
         outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False)
         ids = [list(o.outputs[0].token_ids)[:n_new] for o in outs]
         assert all(len(x) == n_new for x in ids), [len(x) for x in ids]
-        return torch.tensor(ids, dtype=torch.long)
+        return torch.tensor(ids, dtype=torch.long, device=device)
 
     @torch.no_grad()
     def generate_vanilla(self, prompt_ids: torch.Tensor, n_new: int) -> torch.Tensor:
@@ -144,14 +145,23 @@ class InklingVLLMBackbone(Backbone):
         out = []
         for g in self.kv_cfg.kv_cache_groups:
             spec = next(iter(g.distinct_specs))
-            out.append((g.block_size, g.page_size_bytes, len(g.layer_names), getattr(spec, "sliding_window", None)))
+            reach = g.sliding_window_reach            # 0 = full attention
+            out.append((g.block_size, g.page_size_bytes, len(g.layer_names), reach or None, type(spec).__name__))
         return out
 
     def kv_bytes_for_sequence(self, n_tokens: int) -> int:
-        """KV bytes vLLM allocates for one sequence of ``n_tokens`` (blocks are whole; sliding-window
-        groups keep at most ``window`` tokens)."""
+        """KV bytes vLLM holds for one sequence of ``n_tokens`` at the end of decoding: whole blocks;
+        sliding-window groups keep ``reach`` tokens plus the block being written (vLLM frees the rest)."""
         total = 0
-        for block, page, _, window in self.kv_groups():
-            kept = n_tokens if window is None else min(n_tokens, window + block)
+        for block, page, _, reach, _ in self.kv_groups():
+            kept = n_tokens if reach is None else min(n_tokens, reach + block)
             total += -(-kept // block) * page
         return total
+
+    def kv_bytes_allocated(self) -> int:
+        """Bytes of KV blocks currently in use by the engine (peak over a run must be sampled)."""
+        sched = self.llm.llm_engine.engine_core.engine_core.scheduler
+        mgr = sched.kv_cache_manager
+        pool = mgr.block_pool
+        used = pool.num_gpu_blocks - pool.get_num_free_blocks()
+        return used * self.kv_cfg.kv_cache_groups[0].page_size_bytes   # uniform page size across groups

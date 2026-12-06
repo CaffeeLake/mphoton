@@ -75,13 +75,65 @@ Held-out PPL (2 batches x 4 x 2048 tokens each):
 | 600 | 46.1 | 27.4 | 93.3 | 0.023 |
 | 1200 | **40.0** | **24.2** | **80.4** | 0.0061 |
 
-Still falling at the end; no plateau. The vanilla-model baseline on the same
-batches is in section 4 (fill in). Token loss at step 1 was 4.57 (the frozen
+Still falling at the end; no plateau. Token loss at step 1 was 4.57 (the frozen
 LLM alone with random prefixes already "works" inside a 16-token window), so
 the numbers above measure how much of the long-range context the hierarchy
 hands back to the LLM.
 
-## 4. Traps
+Quality vs vanilla (`eval.py`, same 4 batches x 2 x 2048 tokens, token 0 excluded):
+
+| set | vanilla PPL (full 2048 ctx) | PHOTON PPL (step 1200) |
+|---|---|---|
+| val_en | 9.18 | 39.9 |
+| val_ja | 8.05 | 24.1 |
+| wikitext | 8.07 | 80.3 |
+
+Greedy samples (`runs/ink16x4/eval.log`): fluent, locally coherent, topic
+drifts within ~30 tokens ("Roman Empire" -> "Ottoman Empire"; the fibonacci
+docstring -> `def __init__`). RecGen and HierGen produce identical 64-token
+continuations (rec loss 0.006). Needle (codeword at prompt start, question at
+end, chat format): vanilla 3/3 (564 / 2100 / 8244 tokens), PHOTON 0/3 in both
+modes - the answer ignores the prompt entirely. At 9.8M training tokens the
+hierarchy carries a topic prior, not content. Not a RecGen-vs-HierGen effect.
+
+Continuation: `train2.log`, `--resume --steps 4000` (WSD schedule extends the
+constant-LR phase; cosine over the last 30%).
+
+## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
+
+Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
+weights, `enable_prompt_embeds` with the Inkling2 refusal patched out, mixed
+prompts = R_1 embedding rows + known chunk tokens; one request per chunk).
+KV per sample: vanilla = vLLM's block accounting for prompt+generated (12 groups,
+2 MiB blocks: 6 conv-state groups keep 3 tokens, 5 sliding groups 1023, 1 full);
+PHOTON = hierarchy caches (F^(2) [+F^(1) in hier], G^(2) window) + one vLLM
+token window of R_1+C_1 = 20 tokens (block granularity: 36 MiB, could be 4x
+smaller with 16-token blocks).
+
+| regime (prompt/new) | mode | tok/s (batch) | KV GiB/sample | TPM Ktok/s/GiB | hierarchy prefill |
+|---|---|---|---|---|---|
+| PF 2048/128 | vanilla | 56.4 | 0.256 | 0.22 | - |
+| PF 2048/128 | RecGen | 133.5 | 0.0357 | 3.74 | 25 ms |
+| PF 2048/128 | HierGen | 134.4 | 0.0378 | 3.55 | 25 ms |
+| DE 128/2048 | vanilla | 131.9 | 0.256 | 0.52 | - |
+| DE 128/2048 | RecGen | 164.9 | 0.0357 | 4.61 | 10 ms |
+| DE 128/2048 | HierGen | 167.6 | 0.0378 | 4.43 | 6 ms |
+
+tok/s counts generated tokens over wall time including prefill. PF: 2.4x
+throughput, 7.2x less KV, 17x TPM (the 2048-token LLM prefill is replaced by a
+25 ms hierarchy prefill; the LLM only ever sees 20-token windows). DE: 1.25x -
+the DE run is 128 sequential vLLM requests of 16 decode steps each, so engine
+per-request overhead dominates; a resident engine with in-process chunk
+scheduling would do better. RecGen vs HierGen is a wash in time at L=2 (F^(1) is
+a 4-layer 1024-d model; the difference is 2.2 MB of KV). Outputs of the two
+modes are identical on these prompts.
+
+Caveat: these are efficiency numbers of a model whose quality is far below
+vanilla (section 3). They show the mechanics work and where the time goes; they
+do not show a Pareto improvement.
+
+## 5. Traps
+## 5. Traps
 
 - (from the sibling repo) `apply_chat_template(..., return_tensors="pt")` needs
   `return_dict=True`; `reasoning_effort=0.0` shortens but does not remove the

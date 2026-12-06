@@ -43,14 +43,27 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 
 ## 4. Evaluation
 
-- [ ] `bench.py`: per-sample KV memory and tokens/s for vanilla Inkling vs
+- [x] `bench.py` (HANDOVER 4): per-sample KV memory and tokens/s for vanilla Inkling vs
   PHOTON HierGen vs RecGen, PF (2048 in / 128 out) and DE (128 in / 2048 out),
   mirroring Table 1 / Table 2.
-- [ ] Quality: held-out PPL of the converted model vs vanilla; a few greedy
+- [x] `eval.py` (HANDOVER 3): held-out PPL of the converted model vs vanilla; a few greedy
   samples; the "codeword at the start of a long prompt" retrieval check from
   the note.com article.
+
+## 4b. Next experiments
+
+- [~] Continue `runs/ink16x4` to 4000 steps (running, ETA in `train2.log`).
+- [ ] Lower compression: C=(8,4), R=(8,4) or L=1 with C=16 — the 64:1 bottleneck
+  into 4 prefix vectors is the suspected cause of the content loss (needle 0/3).
+- [ ] Feed the encoder a mid-layer LLM hidden state instead of the embedding
+  (richer X^(0); costs one partial LLM pass at prefill).
+- [ ] vLLM path: keep one engine request alive per sequence and append chunks
+  instead of one request per chunk (DE overhead); 16-token KV blocks.
+- [ ] Train the recursive loss at level 1 in the LLM's own space (requires the
+  LLM final hidden state as target; skipped so far).
 
 ## 5. Docs
 
 - [x] Skeletons of README / AGENTS / PLANS / HANDOVER.
+- [x] Progress/ETA convention (AGENTS.md, `photon/progress.py`).
 - [ ] Keep updated at every milestone.
