@@ -408,15 +408,19 @@ def add_args(ap):
 
 
 def main():
+    # `longeval.py run ...` / `longeval.py report ...` / `longeval.py ...` (orchestrate): one flat parser,
+    # the optional leading word selects the mode (a required --task on both a parent and a subparser
+    # made the child invocation fail before).
+    argv = sys.argv[1:]
+    cmd = argv.pop(0) if argv and argv[0] in ("run", "report") else None
     ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd")
-    p_run = sub.add_parser("run", help="(child) evaluate one model"); add_args(p_run); p_run.add_argument("--model", required=True)
-    p_rep = sub.add_parser("report", help="print tables from caches; no GPU"); add_args(p_rep)
     add_args(ap)
-    args = ap.parse_args()
-    if args.cmd == "run":
+    ap.add_argument("--model", default=None, help="(run) the one model to evaluate")
+    args = ap.parse_args(argv)
+    if cmd == "run":
+        assert args.model, "--model required"
         return run_model(args)
-    if args.cmd == "report":
+    if cmd == "report":
         return report(args)
     cfg = task_config(args)
     for m in args.models.split(","):

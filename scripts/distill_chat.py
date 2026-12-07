@@ -28,7 +28,8 @@ ap.add_argument("--max-tokens", type=int, default=1024)
 ap.add_argument("--max-prompt", type=int, default=1024)
 ap.add_argument("--batch", type=int, default=64)
 ap.add_argument("--temperature", type=float, default=0.0)
-ap.add_argument("--gpu-util", type=float, default=None)
+ap.add_argument("--gpu-util", type=float, default=None, help="(unused; kept for compatibility)")
+ap.add_argument("--kv-gib", type=float, default=None, help="vLLM KV pool; default sized for batch x (prompt+answer)")
 args = ap.parse_args()
 
 from datasets import load_dataset
@@ -42,10 +43,14 @@ for _ in range(args.skip + done):
     next(ds)
 print(f"resuming after {done} written; MemAvailable {mem_available_gib():.1f} GiB", flush=True)
 
-util = args.gpu_util or max(0.15, min(26.0, mem_available_gib() - 4) / 121.6)
+# KV pool: ~1 MiB per token (12 cache groups, 2 MiB pages); batch x (prompt + answer) tokens in
+# flight, plus slack. The first run capped the engine at 26 GiB total = 2.8 GiB KV = 1456 blocks,
+# which throttled 64 sequences x 2k tokens to a few at a time (6.4 s per conversation).
+kv_gib = args.kv_gib or min(40.0, max(8.0, args.batch * (args.max_prompt + args.max_tokens) * 1.1 / 1024))
 llm = LLM(model="../Inkling-2-Mini-Uncensored-V1", trust_remote_code=True, max_model_len=args.max_prompt + args.max_tokens + 16,
-          gpu_memory_utilization=util, max_num_seqs=args.batch, attention_backend="TRITON_ATTN",
+          kv_cache_memory_bytes=int(kv_gib * 2**30), max_num_seqs=args.batch, attention_backend="TRITON_ATTN",
           limit_mm_per_prompt={"image": 0, "video": 0}, skip_mm_profiling=True)
+print(f"KV pool {kv_gib:.1f} GiB", flush=True)
 tok = llm.get_tokenizer()
 sp = SamplingParams(max_tokens=args.max_tokens, temperature=args.temperature, skip_special_tokens=False, detokenize=False)
 
