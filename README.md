@@ -85,6 +85,16 @@ curl localhost:8001/v1/responses -d '{"model":"mphoton","input":"Hi","max_output
       "reasoning":{"effort":"low"},"stream":true}'
 ```
 
+Memory cap: `--max-total-tokens N` (SGLang's flag of the same name) bounds the
+sum of `prompt + max_tokens` over live sequences; requests beyond it queue
+(`/stats` shows `waiting` and `reserved_tokens`), a single request that can
+never fit gets 400. It also sizes vLLM's KV pool to one token window per
+admissible sequence (the LLM never holds more than `R_1 + C_1` tokens per
+sequence, so the pool is small: 36 MiB per live sequence). `--kv-cache-memory-gib`
+sets the pool explicitly instead. The hierarchy's own caches are plain torch
+tensors (F^(2): ~1 KiB per 64 context tokens per sequence) and are covered by
+the same token cap.
+
 `/v1/responses` follows the OpenAI Responses API (string or message-list
 `input`, `instructions`, `previous_response_id` chaining, `reasoning.effort`
 -> the template's `reasoning_effort`, SSE events `response.created` ...

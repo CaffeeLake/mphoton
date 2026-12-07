@@ -104,8 +104,19 @@ class FakeEngine:
             s = script(self.tokenizer, "let me think", "hello world")
         self.scripts[req_id] = s[: params.max_tokens]
 
+    max_total_tokens = None
+
     def has_unfinished(self):
         return bool(self.scripts)
+
+    def fits(self, n, params):
+        return True
+
+    def too_large(self, n, params):
+        return False
+
+    def reserved_tokens(self):
+        return 0
 
     def step(self):
         events = []
@@ -212,3 +223,17 @@ def test_responses_stream_events(client):
 def test_completions_raw(client):
     d = client.post("/v1/completions", json={"prompt": "abc", "max_tokens": 64}).json()
     assert d["choices"][0]["text"] == "let me thinkhello world"      # raw: specials dropped, no split
+
+
+def test_admission_control_real_engine_logic():
+    """PhotonEngine.fits / too_large / reserved_tokens without a GPU."""
+    from photon.engine import GenParams, PhotonEngine, Seq
+    eng = PhotonEngine.__new__(PhotonEngine)
+    eng.max_total_tokens, eng.seqs = 1000, {}
+    assert eng.fits(500, GenParams(max_tokens=500)) and not eng.fits(500, GenParams(max_tokens=501))
+    assert eng.too_large(600, GenParams(max_tokens=500)) and not eng.too_large(500, GenParams(max_tokens=500))
+    eng.seqs["a"] = Seq(req_id="a", params=GenParams(max_tokens=300), state=None, prompt_len=300)
+    assert eng.reserved_tokens() == 600 and eng.fits(100, GenParams(max_tokens=300)) and not eng.fits(101, GenParams(max_tokens=300))
+    eng.seqs["a"].finished = True
+    assert eng.reserved_tokens() == 0
+    print(PhotonEngine.__mro__)

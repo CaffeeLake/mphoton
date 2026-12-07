@@ -69,12 +69,17 @@ class InklingVLLMBackbone(Backbone):
 
     def __init__(self, model_id: str = "../Inkling-2-Mini-Uncensored-V1", max_model_len: int = 4096,
                  gpu_memory_utilization: float | None = None, max_num_seqs: int = 64,
-                 kv_headroom_gib: float = 6.0, enforce_eager: bool = False):
+                 kv_headroom_gib: float = 6.0, enforce_eager: bool = False,
+                 kv_cache_memory_bytes: int | None = None):
         super().__init__()
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         _patch_prompt_embeds_refusal()
         from vllm import LLM, SamplingParams
 
+        extra = {}
+        if kv_cache_memory_bytes is not None:
+            # explicit KV pool (vLLM's --kv-cache-memory-bytes); gpu_memory_utilization is then ignored by vLLM
+            extra["kv_cache_memory_bytes"] = int(kv_cache_memory_bytes)
         if gpu_memory_utilization is None:
             # fraction of *total* memory vLLM may hold: weights (~20 GiB) + KV + headroom, bounded by
             # what is available right now (MemAvailable is the honest figure on this unified machine)
@@ -86,7 +91,7 @@ class InklingVLLMBackbone(Backbone):
                        gpu_memory_utilization=gpu_memory_utilization, max_num_seqs=max_num_seqs,
                        attention_backend="TRITON_ATTN", limit_mm_per_prompt={"image": 0, "video": 0},
                        skip_mm_profiling=True, enable_prompt_embeds=True, enable_prefix_caching=False,
-                       enforce_eager=enforce_eager)
+                       enforce_eager=enforce_eager, **extra)
         self.SamplingParams = SamplingParams
         self.model = reach_model(self.llm)
         self.text = self.model.model
@@ -140,6 +145,27 @@ class InklingVLLMBackbone(Backbone):
         return torch.tensor([list(o.outputs[0].token_ids)[:n_new] for o in outs], dtype=torch.long)
 
     # -- memory accounting --------------------------------------------------
+    @staticmethod
+    def estimate_kv_bytes_per_token(model_id: str) -> int:
+        """Upper bound of vLLM's per-token KV footprint for this checkpoint, from its config only
+        (needed before the engine exists). Every layer *execution* (24 layers, 12 of them 3x) caches
+        K/V (bf16) and the 4 short-conv states; vLLM pads these into 2 MiB pages, which is what
+        ``kv_groups()`` reports exactly once the engine is up."""
+        import json
+        from pathlib import Path
+        cfg = json.loads((Path(model_id) / "config.json").read_text())["text_config"]
+        loop = cfg.get("loop_config") or {}
+        execs = cfg["num_hidden_layers"] + (loop.get("core_end", 0) - loop.get("core_start", 0)) * (loop.get("num_passes", 1) - 1)
+        kv = 2 * cfg["num_key_value_heads"] * cfg["head_dim"] * 2
+        conv = 4 * cfg["hidden_size"] * 2
+        return execs * (kv + conv)
+
+    def kv_capacity_tokens(self) -> int:
+        """Tokens the live pool can hold, by the smallest group (whole blocks)."""
+        pool = self.llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_manager.block_pool
+        blocks = pool.num_gpu_blocks // len(self.kv_cfg.kv_cache_groups)
+        return min(blocks * g.block_size for g in self.kv_cfg.kv_cache_groups)
+
     def kv_groups(self):
         """[(group block_size, bytes per block across the group's layers, n_layers, sliding_window)]."""
         out = []

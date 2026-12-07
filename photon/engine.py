@@ -60,7 +60,9 @@ class Seq:
 
 
 class PhotonEngine:
-    def __init__(self, model: PhotonModel, backbone: InklingVLLMBackbone, eos_token_id: int | None):
+    def __init__(self, model: PhotonModel, backbone: InklingVLLMBackbone, eos_token_id: int | None,
+                 max_total_tokens: int | None = None):
+        self.max_total_tokens = max_total_tokens
         self.model = model
         self.backbone = backbone
         self.llm_engine = backbone.llm.llm_engine
@@ -75,12 +77,22 @@ class PhotonEngine:
     # ------------------------------------------------------------------ setup
     @classmethod
     def from_adapter(cls, adapter_dir: str | Path, max_num_seqs: int = 128, kv_headroom_gib: float = 4.0,
-                     max_model_len: int | None = None, enforce_eager: bool = False) -> "PhotonEngine":
+                     max_model_len: int | None = None, enforce_eager: bool = False,
+                     max_total_tokens: int | None = None, kv_cache_memory_bytes: int | None = None) -> "PhotonEngine":
+        """``max_total_tokens`` (SGLang's --max-total-tokens): cap on context tokens (prompt + max_tokens,
+        reserved at admission) summed over live sequences; also sizes vLLM's KV pool so that it holds one
+        token window per possible live sequence, unless ``kv_cache_memory_bytes`` is given explicitly."""
         cfg, weights, meta = load_adapter(adapter_dir)
         window = cfg.prefix_lens[0] + cfg.chunk_sizes[0]
+        if max_total_tokens is not None and kv_cache_memory_bytes is None:
+            # the LLM holds at most `window` tokens per live sequence; blocks are up to 64 tokens, so
+            # budget one 64-token block per sequence, for as many sequences as the token cap allows
+            n_seqs = max(1, min(max_num_seqs, max_total_tokens // window))
+            per_tok = InklingVLLMBackbone.estimate_kv_bytes_per_token(meta["base_model"])
+            kv_cache_memory_bytes = n_seqs * 64 * per_tok + 256 * 2**20
         backbone = InklingVLLMBackbone(meta["base_model"], max_model_len=max_model_len or max(64, window + 16),
                                        max_num_seqs=max_num_seqs, kv_headroom_gib=kv_headroom_gib,
-                                       enforce_eager=enforce_eager)
+                                       enforce_eager=enforce_eager, kv_cache_memory_bytes=kv_cache_memory_bytes)
         model = PhotonModel(cfg, backbone)
         missing, unexpected = model.load_state_dict(weights, strict=False)
         assert not unexpected, unexpected[:5]
@@ -90,9 +102,24 @@ class PhotonEngine:
                 p.data = p.data.to("cuda", torch.bfloat16)
         model.eval()
         eos = backbone.llm.llm_engine.model_config.hf_config.eos_token_id
-        eng = cls(model, backbone, eos if isinstance(eos, int) else None)
+        eng = cls(model, backbone, eos if isinstance(eos, int) else None, max_total_tokens=max_total_tokens)
         eng.meta = meta
+        eng.window = window
         return eng
+
+    # ------------------------------------------------------------- admission
+    def reserved_tokens(self) -> int:
+        """Context tokens reserved by live sequences (prompt + max_tokens each)."""
+        return sum(s.prompt_len + s.params.max_tokens for s in self.seqs.values() if not s.finished)
+
+    def fits(self, prompt_len: int, params: GenParams) -> bool:
+        if self.max_total_tokens is None:
+            return True
+        return self.reserved_tokens() + prompt_len + params.max_tokens <= self.max_total_tokens
+
+    def too_large(self, prompt_len: int, params: GenParams) -> bool:
+        """A request that could never be admitted, even on an idle engine."""
+        return self.max_total_tokens is not None and prompt_len + params.max_tokens > self.max_total_tokens
 
     @property
     def tokenizer(self):

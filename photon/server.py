@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import json
 import queue
 import threading
@@ -51,17 +52,24 @@ RESPONSES_MAX = 256
 
 
 # ----------------------------------------------------------------------------- engine thread
+WAITING: "collections.deque[tuple[str, list[int], GenParams, queue.Queue]]" = collections.deque()
+
+
 def engine_loop():
     eng = ENGINE
     while True:
         try:
             while True:
-                req_id, ids, params, q = SUBMIT.get(block=not eng.has_unfinished(), timeout=0.05)
-                with LOCK:
-                    STREAMS[req_id] = q
-                eng.add_request(ids, params, req_id)
+                WAITING.append(SUBMIT.get(block=not eng.has_unfinished() and not WAITING, timeout=0.05))
         except queue.Empty:
             pass
+        # admit in arrival order while the token budget (--max-total-tokens) allows
+        while WAITING and eng.fits(len(WAITING[0][1]), WAITING[0][2]):
+            req_id, ids, params, q = WAITING.popleft()
+            with LOCK:
+                STREAMS[req_id] = q
+            eng.add_request(ids, params, req_id)
+        STATS["waiting"] = len(WAITING)
         if not eng.has_unfinished():
             continue
         for req_id, new, finished in eng.step():
@@ -77,6 +85,9 @@ def engine_loop():
 
 
 def submit(ids: list[int], params: GenParams) -> tuple[str, queue.Queue]:
+    if ENGINE.too_large(len(ids), params):
+        raise HTTPException(400, f"prompt ({len(ids)}) + max_tokens ({params.max_tokens}) exceeds "
+                                 f"--max-total-tokens {ENGINE.max_total_tokens}")
     req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
     q: queue.Queue = queue.Queue()
     STATS["requests"] += 1
@@ -232,7 +243,8 @@ async def health():
 
 @app.get("/stats")
 async def stats():
-    return {**STATS, "live": len(ENGINE.seqs), "uptime_s": time.time() - STATS["started"]}
+    return {**STATS, "live": len(ENGINE.seqs), "uptime_s": time.time() - STATS["started"],
+            "reserved_tokens": ENGINE.reserved_tokens(), "max_total_tokens": ENGINE.max_total_tokens}
 
 
 @app.get("/v1/models")
@@ -462,11 +474,22 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--max-num-seqs", type=int, default=128)
-    ap.add_argument("--kv-headroom-gib", type=float, default=4.0)
+    ap.add_argument("--kv-headroom-gib", type=float, default=4.0,
+                    help="vLLM KV pool size when neither --max-total-tokens nor --kv-cache-memory-gib is given")
+    ap.add_argument("--max-total-tokens", type=int, default=None,
+                    help="SGLang-style cap: sum over live sequences of prompt + max_tokens; requests beyond it wait. "
+                         "Also sizes the vLLM KV pool (one token window per admissible sequence).")
+    ap.add_argument("--kv-cache-memory-gib", type=float, default=None,
+                    help="explicit vLLM KV pool size (overrides the size derived from --max-total-tokens)")
     ap.add_argument("--served-model-name", default="mphoton")
     args = ap.parse_args()
     MODEL_NAME = args.served_model_name
-    ENGINE = PhotonEngine.from_adapter(args.adapter, max_num_seqs=args.max_num_seqs, kv_headroom_gib=args.kv_headroom_gib)
+    kv_bytes = int(args.kv_cache_memory_gib * 2**30) if args.kv_cache_memory_gib else None
+    ENGINE = PhotonEngine.from_adapter(args.adapter, max_num_seqs=args.max_num_seqs, kv_headroom_gib=args.kv_headroom_gib,
+                                       max_total_tokens=args.max_total_tokens, kv_cache_memory_bytes=kv_bytes)
+    print(f"vLLM KV pool: {ENGINE.backbone.kv_capacity_tokens()} tokens = "
+          f"{ENGINE.backbone.kv_capacity_tokens() // ENGINE.window} token windows of {ENGINE.window}; "
+          f"max_total_tokens {ENGINE.max_total_tokens}", flush=True)
     threading.Thread(target=engine_loop, daemon=True, name="photon-engine").start()
     print(f"mPHOTON server: adapter {args.adapter} (step {ENGINE.meta.get('step')}), base {ENGINE.meta['base_model']}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
