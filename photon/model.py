@@ -170,12 +170,18 @@ class PhotonModel(nn.Module):
 
     # --------------------------------------------------------------- training
     def forward(self, input_ids: torch.Tensor, return_logits: bool = False,
-                window_fraction: float = 1.0, generator: torch.Generator | None = None) -> PhotonOutput:
+                window_fraction: float = 1.0, generator: torch.Generator | None = None,
+                loss_mask: torch.Tensor | None = None) -> PhotonOutput:
         """Teacher-forced forward over (B, T) tokens, T a multiple of prod(C).
 
         Every token is predicted from the hierarchy (the first token of each
         chunk from the converter prefix; the first token of the sequence from
         the start latents; the loss includes them all).
+
+        ``loss_mask`` (B, T) bool/0-1 selects the tokens that count in the token
+        loss (e.g. assistant turns of a chat). The hierarchy still encodes every
+        token. With ``window_fraction < 1`` windows without any masked-in token
+        are never sampled.
 
         ``window_fraction < 1`` runs the token decoder on a random subset of the
         level-1 windows only (the hierarchy above is still computed for the
@@ -204,15 +210,26 @@ class PhotonModel(nn.Module):
         windows = self.token_windows(cond1, emb_dec)                        # (B*M1, R1+C1, dim)
         R1, C1 = self.R(1), self.C(1)
         targets = input_ids.view(-1, C1)                                    # (B*M1, C1)
+        mask = None if loss_mask is None else loss_mask.to(torch.bool).view(-1, C1)
         if window_fraction < 1.0:
             assert not return_logits
-            n_keep = max(1, int(round(windows.shape[0] * window_fraction)))
-            keep = torch.randperm(windows.shape[0], generator=generator, device="cpu")[:n_keep].to(windows.device)
+            n_win = windows.shape[0]
+            eligible = torch.arange(n_win, device="cpu") if mask is None else mask.any(1).nonzero().flatten().cpu()
+            n_keep = max(1, min(len(eligible), int(round(n_win * window_fraction))))
+            perm = torch.randperm(len(eligible), generator=generator)[:n_keep]
+            keep = eligible[perm].to(windows.device)
             windows, targets = windows[keep], targets[keep]
+            if mask is not None:
+                mask = mask[keep]
         hidden = self.backbone.decode(windows)
         pred = hidden[:, R1 - 1: R1 + C1 - 1, :]                            # predicts the C1 chunk tokens
         logits = self.backbone.logits(pred)                                 # (N, C1, V) fp32
-        token_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+        if mask is None:
+            token_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+        else:
+            per_tok = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), reduction="none")
+            m = mask.reshape(-1).float()
+            token_loss = (per_tok * m).sum() / m.sum().clamp_min(1.0)
         if return_logits:
             logits = logits.view(B, T, -1)
         rec_loss = sum(rec.values()) if rec else logits.new_zeros(())

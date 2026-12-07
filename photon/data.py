@@ -24,6 +24,12 @@ SOURCES = {
     "wikitext": ("Salesforce/wikitext", dict(name="wikitext-103-raw-v1", split="test")),
 }
 
+# chat corpora: (repo, load kwargs, column holding the message list)
+CHAT_SOURCES = {
+    "chat_en": ("HuggingFaceH4/ultrachat_200k", dict(split="train_sft"), "messages"),
+    "chat_ja": ("llm-jp/magpie-sft-v1.0", dict(split="train"), "conversations"),
+}
+
 
 def build_corpus(name: str, tokenizer, target_tokens: int, skip_docs: int = 0, source: str | None = None,
                  batch_docs: int = 256, min_chars: int = 200) -> Path:
@@ -102,3 +108,124 @@ class PackedDataset(Dataset):
 
 def collate(batch):
     return torch.stack(batch, 0)
+
+
+# ----------------------------------------------------------------------------- chat corpora
+def build_chat_corpus(name: str, tokenizer, target_tokens: int, seq_len: int, meta_context: int,
+                      skip_docs: int = 0, source: str | None = None, reasoning_effort=0.0,
+                      max_turns: int = 8) -> Path:
+    """Render conversations through the chat template, keep the assistant-token mask, and write
+    fixed-length records ``<name>.chat.bin`` (uint32 ids) + ``<name>.mask.bin`` (uint8).
+
+    Each conversation becomes one record of ``seq_len`` tokens: truncated (at a whole turn where
+    possible, else hard) or right-padded with the pad token; padding has mask 0. The chat
+    template emits ``Thinking effort level: <reasoning_effort>`` as a system line; assistant
+    turns of these datasets carry no reasoning, so they render as
+    ``<|message_model|><|content_text|>...<|end_message|><|content_model_end_sampling|>``.
+    """
+    from datasets import load_dataset
+
+    assert seq_len % meta_context == 0
+    CACHE.mkdir(parents=True, exist_ok=True)
+    out_ids, out_mask = CACHE / f"{name}.chat.bin", CACHE / f"{name}.mask.bin"
+    if out_ids.exists():
+        return out_ids
+    repo, kw, column = CHAT_SOURCES[source or name]
+    ds = iter(load_dataset(repo, streaming=True, **kw))
+    for _ in range(skip_docs):
+        next(ds)
+    pad = tokenizer.pad_token_id
+    ids_buf, mask_buf = [], []
+    total_tokens = total_mask = n_docs = n_trunc = 0
+    for ex in ds:
+        msgs = [{"role": m["role"], "content": m["content"]} for m in ex[column]
+                if m.get("role") in ("system", "user", "assistant") and isinstance(m.get("content"), str)]
+        if not msgs or msgs[0]["role"] == "assistant":
+            continue
+        msgs = msgs[:max_turns]
+        if msgs[-1]["role"] != "assistant":
+            msgs = msgs[:-1]
+        if len(msgs) < 2:
+            continue
+        r = tokenizer.apply_chat_template(msgs, tokenize=True, return_dict=True, return_assistant_tokens_mask=True,
+                                          reasoning_effort=reasoning_effort)
+        ids, mask = list(r["input_ids"]), list(r["assistant_masks"])
+        if len(ids) > seq_len:
+            # drop trailing turns until it fits; if even the first exchange does not, hard-truncate
+            while len(msgs) > 2 and len(ids) > seq_len:
+                msgs = msgs[:-2]
+                r = tokenizer.apply_chat_template(msgs, tokenize=True, return_dict=True,
+                                                  return_assistant_tokens_mask=True, reasoning_effort=reasoning_effort)
+                ids, mask = list(r["input_ids"]), list(r["assistant_masks"])
+            if len(ids) > seq_len:
+                ids, mask = ids[:seq_len], mask[:seq_len]
+                n_trunc += 1
+        if sum(mask) == 0:
+            continue
+        n_pad = seq_len - len(ids)
+        ids_buf.append(np.asarray(ids + [pad] * n_pad, dtype=np.uint32))
+        mask_buf.append(np.asarray(mask + [0] * n_pad, dtype=np.uint8))
+        total_tokens += len(ids); total_mask += sum(mask); n_docs += 1
+        if total_tokens >= target_tokens:
+            break
+    np.stack(ids_buf).tofile(out_ids)
+    np.stack(mask_buf).tofile(out_mask)
+    (CACHE / f"{name}.json").write_text(json.dumps({
+        "source": repo, "kw": kw, "docs": n_docs, "seq_len": seq_len, "tokens": int(total_tokens),
+        "assistant_tokens": int(total_mask), "hard_truncated": n_trunc, "skip_docs": skip_docs,
+        "reasoning_effort": reasoning_effort, "kind": "chat"}))
+    return out_ids
+
+
+class ChatDataset(Dataset):
+    """Fixed-length chat records with an assistant loss mask: items are (ids, mask) of shape (seq_len,)."""
+
+    def __init__(self, names: list[str], seq_len: int, meta_context: int, seed: int = 0):
+        assert seq_len % meta_context == 0
+        self.seq_len = seq_len
+        self.ids = [np.memmap(CACHE / f"{n}.chat.bin", dtype=np.uint32, mode="r").reshape(-1, seq_len) for n in names]
+        self.masks = [np.memmap(CACHE / f"{n}.mask.bin", dtype=np.uint8, mode="r").reshape(-1, seq_len) for n in names]
+        self.index = [(i, j) for i, a in enumerate(self.ids) for j in range(a.shape[0])]
+        np.random.default_rng(seed).shuffle(self.index)
+
+    def __len__(self):
+        return len(self.index)
+
+    def __getitem__(self, k):
+        i, j = self.index[k]
+        return (torch.from_numpy(self.ids[i][j].astype(np.int64)),
+                torch.from_numpy(self.masks[i][j].astype(np.bool_)))
+
+
+class MixedDataset(Dataset):
+    """Plain text (mask = all ones) and chat records side by side; items are (ids, mask)."""
+
+    def __init__(self, text_names: list[str], chat_names: list[str], seq_len: int, meta_context: int,
+                 chat_fraction: float = 0.5, seed: int = 0):
+        self.text = PackedDataset(text_names, seq_len, meta_context, seed=seed) if text_names else None
+        self.chat = ChatDataset(chat_names, seq_len, meta_context, seed=seed) if chat_names else None
+        n_text = len(self.text) if self.text else 0
+        n_chat = len(self.chat) if self.chat else 0
+        if self.text and self.chat:
+            # interleave so that a fraction `chat_fraction` of items are chat (cycling the shorter one)
+            n = max(n_text, n_chat)
+            n_c = int(round(n * chat_fraction)); n_t = n - n_c
+            self.items = [("t", i % n_text) for i in range(n_t)] + [("c", i % n_chat) for i in range(n_c)]
+        else:
+            self.items = [("t", i) for i in range(n_text)] + [("c", i) for i in range(n_chat)]
+        np.random.default_rng(seed).shuffle(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, k):
+        kind, i = self.items[k]
+        if kind == "t":
+            ids = self.text[i]
+            return ids, torch.ones_like(ids, dtype=torch.bool)
+        return self.chat[i]
+
+
+def collate_masked(batch):
+    ids, masks = zip(*batch)
+    return torch.stack(ids, 0), torch.stack(masks, 0)

@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 
 from photon.backbone import ScratchBackbone
 from photon.config import PhotonConfig, TransformerConfig
-from photon.data import PackedDataset, collate
+from photon.data import ChatDataset, MixedDataset, PackedDataset, collate, collate_masked
 from photon.model import PhotonModel
 from photon.progress import Progress
 
@@ -73,11 +73,11 @@ def evaluate(model, loaders, device, max_batches):
     res = {}
     for name, dl in loaders.items():
         tok, rec, n = 0.0, 0.0, 0
-        for i, batch in enumerate(dl):
+        for i, (batch, mask) in enumerate(dl):
             if i >= max_batches:
                 break
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
-                out = model(batch.to(device))
+                out = model(batch.to(device), loss_mask=mask.to(device))
             tok += out.token_loss.item(); rec += out.rec_loss.item(); n += 1
         if n:
             res[name] = {"token_loss": tok / n, "ppl": math.exp(tok / n), "rec_loss": rec / n}
@@ -108,8 +108,11 @@ def main():
     ap.add_argument("--decay-frac", type=float, default=0.3)
     ap.add_argument("--wd", type=float, default=0.1)
     ap.add_argument("--clip", type=float, default=1.0)
-    ap.add_argument("--train", default="train_en,train_ja")
+    ap.add_argument("--train", default="train_en,train_ja", help="plain-text corpora (comma list, may be empty)")
+    ap.add_argument("--train-chat", default="", help="chat corpora built by build_chat_corpus (comma list)")
+    ap.add_argument("--chat-fraction", type=float, default=0.5, help="share of chat items when both kinds are given")
     ap.add_argument("--val", default="val_en,val_ja,wikitext")
+    ap.add_argument("--val-chat", default="", help="chat corpora for eval (assistant-token loss)")
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--eval-batches", type=int, default=2)
     ap.add_argument("--save-every", type=int, default=100)
@@ -147,11 +150,15 @@ def main():
         step = state["step"]
         print(f"resumed at step {step}")
 
-    train_ds = PackedDataset(args.train.split(","), args.seq_len, cfg.meta_context, seed=args.seed)
-    dl = DataLoader(train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate, drop_last=True,
+    text_names = [n for n in args.train.split(",") if n]
+    chat_names = [n for n in args.train_chat.split(",") if n]
+    train_ds = MixedDataset(text_names, chat_names, args.seq_len, cfg.meta_context, args.chat_fraction, seed=args.seed)
+    dl = DataLoader(train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate_masked, drop_last=True,
                     num_workers=1, generator=torch.Generator().manual_seed(args.seed + step))
-    val_loaders = {n: DataLoader(PackedDataset([n], args.seq_len, cfg.meta_context), batch_size=args.batch,
-                                 collate_fn=collate) for n in args.val.split(",") if n}
+    val_loaders = {n: DataLoader(MixedDataset([n], [], args.seq_len, cfg.meta_context), batch_size=args.batch,
+                                 collate_fn=collate_masked) for n in args.val.split(",") if n}
+    val_loaders.update({n: DataLoader(MixedDataset([], [n], args.seq_len, cfg.meta_context), batch_size=args.batch,
+                                      collate_fn=collate_masked) for n in args.val_chat.split(",") if n})
 
     def lr_at(s):
         # warmup -> constant -> cosine decay over the last `decay_frac` of the run (WSD-style, so a
@@ -178,11 +185,11 @@ def main():
             batch = next(it)
         except StopIteration:
             it = iter(dl); batch = next(it)
-        batch = batch.to(device)
+        batch, mask = batch[0].to(device), batch[1].to(device)
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
-            res = model(batch, window_fraction=args.window_fraction, generator=gen)
+            res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask)
         (res.loss / args.grad_accum).backward()
         micro += 1
         if micro < args.grad_accum:

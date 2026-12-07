@@ -145,3 +145,23 @@ def test_per_sequence_api_matches_generate():
         model.push_tokens(state, new)
         out += [new[:, i] for i in range(n_new)]
     assert torch.equal(torch.stack(out, 1), ref)
+
+
+def test_loss_mask():
+    cfg, model = make(2)
+    T = cfg.meta_context * 3
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    full = model(ids).token_loss
+    ones = model(ids, loss_mask=torch.ones(2, T, dtype=torch.bool)).token_loss
+    assert torch.allclose(full, ones)
+    mask = torch.zeros(2, T, dtype=torch.bool); mask[:, T // 2:] = True
+    half = model(ids, loss_mask=mask).token_loss
+    out = model(ids, return_logits=True)
+    per = torch.nn.functional.cross_entropy(out.logits.reshape(-1, cfg.vocab_size), ids.reshape(-1), reduction="none").view(2, T)
+    assert torch.allclose(half, per[:, T // 2:].mean(), atol=1e-5)
+    # window subsampling only draws windows that contain masked-in tokens
+    C1 = cfg.chunk_sizes[0]
+    mask = torch.zeros(2, T, dtype=torch.bool); mask[0, :C1] = True       # exactly one window
+    g = torch.Generator().manual_seed(0)
+    sub = model(ids, loss_mask=mask, window_fraction=0.1, generator=g).token_loss
+    assert torch.allclose(sub, per[0, :C1].mean(), atol=1e-5)
