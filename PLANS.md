@@ -1,4 +1,4 @@
-# Plan and status
+# Plan and status (mPHOTON)
 
 Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 

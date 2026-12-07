@@ -1,4 +1,4 @@
-# Handover: results, numbers, traps
+# Handover: results, numbers, traps (mPHOTON)
 
 Rule: a later measurement voids an earlier one; keep only live numbers here.
 Narrative of *why* goes to `README.md`, plan/status to `PLANS.md`.
@@ -82,7 +82,7 @@ hands back to the LLM.
 
 Quality vs vanilla (`eval.py`, same 4 batches x 2 x 2048 tokens, token 0 excluded):
 
-| set | vanilla PPL (full 2048 ctx) | PHOTON PPL (step 1200) |
+| set | vanilla PPL (full 2048 ctx) | mPHOTON PPL (step 1200) |
 |---|---|---|
 | val_en | 9.18 | 39.9 |
 | val_ja | 8.05 | 24.1 |
@@ -92,7 +92,7 @@ Greedy samples (`runs/ink16x4/eval.log`): fluent, locally coherent, topic
 drifts within ~30 tokens ("Roman Empire" -> "Ottoman Empire"; the fibonacci
 docstring -> `def __init__`). RecGen and HierGen produce identical 64-token
 continuations (rec loss 0.006). Needle (codeword at prompt start, question at
-end, chat format): vanilla 3/3 (564 / 2100 / 8244 tokens), PHOTON 0/3 in both
+end, chat format): vanilla 3/3 (564 / 2100 / 8244 tokens), mPHOTON 0/3 in both
 modes - the answer ignores the prompt entirely. At 9.8M training tokens the
 hierarchy carries a topic prior, not content. Not a RecGen-vs-HierGen effect.
 
@@ -143,7 +143,7 @@ weights, `enable_prompt_embeds` with the Inkling2 refusal patched out, mixed
 prompts = R_1 embedding rows + known chunk tokens; one request per chunk).
 KV per sample: vanilla = vLLM's block accounting for prompt+generated (12 groups,
 2 MiB blocks: 6 conv-state groups keep 3 tokens, 5 sliding groups 1023, 1 full);
-PHOTON = hierarchy caches (F^(2) [+F^(1) in hier], G^(2) window) + one vLLM
+mPHOTON = hierarchy caches (F^(2) [+F^(1) in hier], G^(2) window) + one vLLM
 token window of R_1+C_1 = 20 tokens (block granularity: 36 MiB, could be 4x
 smaller with 16-token blocks).
 

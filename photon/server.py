@@ -39,13 +39,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .engine import GenParams, PhotonEngine
 from .inkling_format import Incremental, Parser
 
-app = FastAPI(title="photon")
+app = FastAPI(title="mPHOTON (PHOTON-modoki)")
 ENGINE: PhotonEngine | None = None
 SUBMIT: "queue.Queue[tuple[str, list[int], GenParams, queue.Queue]]" = queue.Queue()
 STREAMS: dict[str, queue.Queue] = {}
 LOCK = threading.Lock()
 STATS = {"requests": 0, "generated_tokens": 0, "started": time.time()}
-MODEL_NAME = "photon"
+MODEL_NAME = "mphoton"
 RESPONSES: dict[str, list[dict]] = {}          # response id -> conversation (for previous_response_id)
 RESPONSES_MAX = 256
 
@@ -237,7 +237,7 @@ async def stats():
 
 @app.get("/v1/models")
 async def models():
-    return {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "photon",
+    return {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "mphoton",
                                         "meta": {k: v for k, v in ENGINE.meta.items() if k != "photon"}}]}
 
 
@@ -463,12 +463,12 @@ def main():
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--max-num-seqs", type=int, default=128)
     ap.add_argument("--kv-headroom-gib", type=float, default=4.0)
-    ap.add_argument("--served-model-name", default="photon")
+    ap.add_argument("--served-model-name", default="mphoton")
     args = ap.parse_args()
     MODEL_NAME = args.served_model_name
     ENGINE = PhotonEngine.from_adapter(args.adapter, max_num_seqs=args.max_num_seqs, kv_headroom_gib=args.kv_headroom_gib)
     threading.Thread(target=engine_loop, daemon=True, name="photon-engine").start()
-    print(f"photon server: adapter {args.adapter} (step {ENGINE.meta.get('step')}), base {ENGINE.meta['base_model']}", flush=True)
+    print(f"mPHOTON server: adapter {args.adapter} (step {ENGINE.meta.get('step')}), base {ENGINE.meta['base_model']}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

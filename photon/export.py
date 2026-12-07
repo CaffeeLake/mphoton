@@ -38,7 +38,8 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
     weights = {k: v.to(dtype).contiguous() for k, v in state["model"].items() if not k.startswith("backbone.")}
     save_file(weights, str(out / "adapter.safetensors"), metadata={"format": "pt"})
     base_abs = str(Path(base_model).resolve())
-    meta = {"photon": cfg.to_dict(), "base_model": base_abs, "step": state.get("step"),
+    meta = {"implementation": "mPHOTON (PHOTON-modoki); verification-only re-implementation, see LICENSE",
+            "photon": cfg.to_dict(), "base_model": base_abs, "step": state.get("step"),
             "dtype": str(dtype).replace("torch.", ""), "source_run": str(run.resolve()),
             "n_params": sum(v.numel() for v in weights.values())}
     (out / "photon_config.json").write_text(json.dumps(meta, indent=2))

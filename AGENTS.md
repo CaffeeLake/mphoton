@@ -1,4 +1,8 @@
-# Working notes for agents in this repo
+# Working notes for agents in this repo (mPHOTON = PHOTON-modoki)
+
+- Naming: the code here is **mPHOTON (PHOTON-modoki)**, never "PHOTON" (that is the
+  paper / Fujitsu's implementation). Use "PHOTON" only when referring to the paper's method.
+- `LICENSE` is not OSS: verification-only, personal use; keep it that way in every doc.
 
 ## Environment
 

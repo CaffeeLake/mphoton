@@ -1,19 +1,23 @@
-# PHOTON — hierarchical autoregressive LM, re-implemented from the paper
+# mPHOTON (PHOTON-modoki) — a hierarchical autoregressive LM, re-implemented from the paper
 
-Re-implementation of **PHOTON: Hierarchical Autoregressive Modeling for Lightspeed
-and Memory-Efficient Language Generation** (Ichikawa et al., arXiv:2512.20687,
-ACL 2026), with two backbones:
+**mPHOTON** is an independent, verification-only re-implementation of
+**PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and
+Memory-Efficient Language Generation** (Ichikawa et al., Fujitsu, arXiv:2512.20687,
+ACL 2026). It is *not* the authors' implementation; "PHOTON" below refers to
+the method in the paper, "mPHOTON" to the code in this repository. See
+`LICENSE`: personal, non-commercial verification use only; anything else
+requires the original authors' permission.
+
+Two backbones:
 
 - a **from-scratch** LLaMA-style backbone (paper-faithful, used for unit tests and
   small training runs), and
 - a **converted LLM** backbone: `../Inkling-2-Mini-Uncensored-V1` is used frozen as
   the level-1 token decoder, the token embedding and the LM head; the hierarchical
-  encoder / converter / level-2 decoder are new, trained modules. This is the
-  "convert an existing LLM into PHOTON" experiment from the two note.com articles
-  by Kiyoyuki Shingu, done independently.
+  encoder / converter / level-2 decoder are new, trained modules.
 
-This is not Fujitsu's implementation. Where the paper is ambiguous the choice made
-here is written down in "Interpretation" below.
+Where the paper is ambiguous the choice made here is written down in
+"Interpretation" below.
 
 ## What PHOTON is (one paragraph)
 
@@ -70,14 +74,14 @@ tests/             pytest unit tests on a tiny scratch model (CPU)
 
 All of these print `[... 12/400 3.0% | 14.2 s/it | eta 1h32m | done ~04:05]` lines.
 
-## Deploying a trained adapter (base model stays NVFP4)
+## Deploying a trained mPHOTON adapter (base model stays NVFP4)
 
 ```
 .venv/bin/python -m photon.export --run runs/ink16x4 --out models/photon-ink16x4 --link-base
 .venv/bin/python -m photon.server --adapter models/photon-ink16x4 --port 8001
-curl localhost:8001/v1/chat/completions -d '{"model":"photon","messages":[{"role":"user","content":"Hi"}],
+curl localhost:8001/v1/chat/completions -d '{"model":"mphoton","messages":[{"role":"user","content":"Hi"}],
       "max_tokens":64,"mode":"rec","chat_template_kwargs":{"reasoning_effort":0.0}}'
-curl localhost:8001/v1/responses -d '{"model":"photon","input":"Hi","max_output_tokens":64,
+curl localhost:8001/v1/responses -d '{"model":"mphoton","input":"Hi","max_output_tokens":64,
       "reasoning":{"effort":"low"},"stream":true}'
 ```
 

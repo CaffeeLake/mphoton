@@ -1,0 +1,77 @@
+mPHOTON (PHOTON-modoki) — Terms of Use / 利用条件
+
+This is NOT an open-source licence.
+
+1. Purpose
+
+   This repository is an independent re-implementation written solely to
+   verify the claims of the paper
+
+     Ichikawa, Takagi, Nakagawa, Kanazawa, Sakai,
+     "PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and
+      Memory-Efficient Language Generation", arXiv:2512.20687 (ACL 2026).
+
+   It is a research reproduction ("PHOTON-modoki", mPHOTON). It is not the
+   authors' implementation, is not affiliated with or endorsed by Fujitsu
+   Limited or the paper's authors, and must not be presented as "PHOTON".
+
+2. Intellectual property
+
+   The method described in the paper may be covered by patents or other
+   intellectual-property rights held by the original authors or their
+   employer (Fujitsu Limited). Nothing in this repository grants, or is
+   able to grant, any licence to those rights.
+
+3. Permitted use
+
+   You may read, run and modify this code ONLY for personal, non-commercial
+   study and verification of the paper.
+
+   Any other use — including but not limited to commercial use, use in a
+   product or service, redistribution as part of another work, or any
+   deployment beyond personal experimentation — requires that you first
+   contact the original authors of the paper and obtain their explicit
+   permission. Obtaining such permission is your responsibility, not that of
+   this repository's contributors.
+
+4. Third-party components
+
+   The base language model used for experiments (Inkling-2-Mini and its
+   derivatives) and all Python packages are subject to their own licences,
+   which this file does not alter.
+
+5. No warranty
+
+   This software is provided "as is", without warranty of any kind. The
+   contributors accept no liability for any damage or infringement arising
+   from its use.
+
+----------------------------------------------------------------------
+
+これは OSS ライセンスではありません。
+
+1. 目的
+   本リポジトリは、論文 "PHOTON: Hierarchical Autoregressive Modeling for
+   Lightspeed and Memory-Efficient Language Generation"（市川ほか、
+   arXiv:2512.20687、ACL 2026）の内容を検証する目的のみで作成された、
+   独立の再実装（mPHOTON = PHOTON-modoki）です。論文著者および富士通株式会社の
+   実装ではなく、両者とは無関係であり、「PHOTON」そのものとして扱わないでください。
+
+2. 知的財産
+   論文の手法は、原著者またはその所属組織の特許その他の知的財産権の対象で
+   ある可能性があります。本リポジトリはそれらに対する何らの権利も付与しません。
+
+3. 許可される利用
+   本コードの閲覧・実行・改変は、論文検証を目的とした個人的・非商用の
+   範囲に限って許可します。
+   商用利用、製品・サービスへの組み込み、他の成果物への再配布、個人的な
+   実験を超える運用など、それ以外の用途については、必ず事前に論文の原著者に
+   問い合わせ、明示的な許可を得てください。許可取得の責任は利用者にあります。
+
+4. 第三者コンポーネント
+   実験に用いるベースモデル（Inkling-2-Mini とその派生）および各 Python
+   パッケージには、それぞれ固有のライセンスが適用されます。
+
+5. 無保証
+   本ソフトウェアは現状有姿で提供され、いかなる保証もありません。利用に
+   起因する損害や権利侵害について、コントリビュータは責任を負いません。
