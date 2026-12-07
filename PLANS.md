@@ -55,13 +55,13 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [x] `photon/export.py`: adapter directory (hierarchy weights bf16 + config + base symlink). No re-quantisation.
 - [x] `photon/engine.py`: continuous scheduler over vLLM `LLMEngine`; EOS/stop; sampling params; RecGen/HierGen per request.
 - [x] `photon/server.py`: OpenAI-compatible server with streaming; `/v1/responses` with reasoning items and `previous_response_id` (user request); protocol tests `tests/test_server.py`. Inkling reasoning/tool-call block parser `photon/inkling_format.py` (chat `tool_calls`, Responses `function_call` items, tool rounds through the chat template).
-- [ ] Smoke test engine + server once the GPU is free (training ends ~11:30); re-run DE benchmark through the engine.
+- [x] Smoke test engine + server (HANDOVER 3c): engine == lockstep output; HTTP load numbers.
 - [-] Native vLLM model plugin (`vllm serve <dir>`): not feasible, see README "Why not a native vLLM model plugin".
 - [ ] (optional) GGUF export of the adapter for a llama.cpp-side driver.
 
 ## 4b. Next experiments
 
-- [~] `runs/ink16x4` continuation shortened to 2600 steps (decay from 1820; `train3.log`, done ~11:30).
+- [x] `runs/ink16x4` to 2600 steps: PPL 35.5 / 22.2 / 72.0 (HANDOVER 3b); adapter `models/mphoton-ink16x4-s2600`.
 - [ ] Lower compression: C=(8,4), R=(8,4) or L=1 with C=16 — the 64:1 bottleneck
   into 4 prefix vectors is the suspected cause of the content loss (needle 0/3).
 - [ ] Feed the encoder a mid-layer LLM hidden state instead of the embedding

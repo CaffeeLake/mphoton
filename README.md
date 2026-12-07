@@ -164,10 +164,13 @@ on top of vLLM's own `LLMEngine`.
 
 - Core + both backbones implemented; unit tests pass (teacher-forced logits ==
   streamed logits for HierGen and RecGen; causality; cache bounds).
-- First converted-LLM run (`runs/ink16x4`, C=(16,4), 1200 steps / 9.8M tokens):
-  PPL 40 (en) / 24 (ja) vs vanilla 9.2 / 8.1; fluent but content-blind
-  (needle 0/3). Training continues to 4000 steps.
-- Inference (vLLM, batch 8): PF 2048/128 — 2.4x throughput, 7.2x less KV, 17x
-  TPM vs vanilla; DE 128/2048 — 1.25x throughput (per-chunk engine overhead).
+- First converted-LLM run (`runs/ink16x4`, C=(16,4), 2600 steps / 21M tokens):
+  PPL 35.5 (en) / 22.2 (ja) / 72 (wikitext) vs vanilla 9.2 / 8.1 / 8.1; fluent
+  but content-blind (needle 0/3). Adapter: `models/mphoton-ink16x4-s2600`.
+- Inference (vLLM NVFP4, batch 8): PF 2048/128 — 2.4x throughput, 7.2x less KV,
+  17x TPM vs vanilla; DE 128/2048 — parity (vLLM step latency bound); 64
+  concurrent sequences through the HTTP server: 813 tok/s.
+- Server verified live: chat / Responses (streaming, reasoning split, tools),
+  `--max-total-tokens` admission control.
 
 Numbers, traps and incidents: `HANDOVER.md`. Plan: `PLANS.md`.

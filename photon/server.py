@@ -259,9 +259,9 @@ async def completions(request: Request):
     body = await request.json()
     tok = ENGINE.tokenizer
     prompt = body.get("prompt")
-    if isinstance(prompt, list):
-        prompt = prompt[0]
-    ids = tok.encode(prompt) if isinstance(prompt, str) else list(prompt)
+    if isinstance(prompt, list) and prompt and isinstance(prompt[0], str):
+        prompt = prompt[0]                                    # list of strings: first only (n=1)
+    ids = tok.encode(prompt) if isinstance(prompt, str) else [int(t) for t in prompt]   # else: token ids
     params = params_from(body)
     req_id, q = submit(ids, params)
     created = int(time.time())

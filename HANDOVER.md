@@ -136,6 +136,51 @@ negligible.
   optimizers could give ~1.3x per-token efficiency on the matrices but are not
   worth the risk until the architecture question (compression ratio) is settled.
 
+### 3b. Final state of `runs/ink16x4` (step 2600, 2026-12-07 11:27)
+
+Shortened continuation (`train3.log`, cosine 3e-4 -> 3e-5 over steps 1820-2600):
+
+| step | val_en | val_ja | wikitext | rec |
+|---|---|---|---|---|
+| 1600 (constant lr) | 40.3 | 24.6 | 82.6 | 0.012 |
+| 2000 | 38.9 | 23.6 | 77.3 | 0.013 |
+| 2600 (end of decay) | **35.5** | **22.2** | **72.0** | 0.0076 |
+
+`eval.py` on the same 4 batches: vanilla 9.18 / 8.05 / 8.07, mPHOTON 35.4 / 22.1 / 71.8.
+Needle still 0/3 in both modes (answers ignore the prompt). The LR decay is worth
+~12% PPL; the plateau at constant LR was real. Exported as
+`models/mphoton-ink16x4-s2600` (adapter, 210M params, base symlinked).
+
+### 3c. Engine / server on the s2600 adapter (vLLM NVFP4, `--max-total-tokens 32768`)
+
+- `scripts/smoke_engine.py`: engine output == lockstep `PhotonModel.generate` output token
+  for token (after fixing `ignore_eos`: vLLM must *suppress* EOS inside a chunk via
+  `min_tokens`, not sample-and-ignore it, otherwise EOS tokens enter the hierarchy).
+  32 seqs x 256 new tokens, prompts 100-2900: 269 tok/s, TTFT 0.55 s, hierarchy KV
+  0.83 MiB/seq.
+- `photon.server` over HTTP (`/tmp/opencode/load2.py`, streaming completions):
+
+  | load | tok/s aggregate | TTFT mean |
+  |---|---|---|
+  | PF: 8 seqs, prompt 2048, new 128 | 171 | 0.51 s |
+  | DE: 8 seqs, prompt 128, new 2048 | 130 | 0.17 s |
+  | 64 seqs, prompt 128, new 256 | **813** | 0.68 s |
+  | 32 seqs, prompt ~20-640, new 256 | 288 | 0.62 s |
+
+  DE at 8 seqs equals vanilla vLLM (132 tok/s): one vLLM step for this model (48 layer
+  executions, launch-bound) is ~60 ms regardless of batch, so throughput scales with the
+  number of live sequences, not with prompt length. The gain of mPHOTON is that the
+  per-sequence cost does not grow with context (KV: 36 MiB window + ~1 KiB per 64 tokens
+  of context), so many long-context sequences fit; vLLM KV pool for 289 windows = 5.8k
+  tokens = 11 GiB page-padded (2 MiB pages x 12 groups; 16-token pages would cut it 4x).
+- Chat/Responses endpoints verified live (reasoning split, Responses SSE event set,
+  tools path). The s2600 model never emits `<|message_model|>`/`<|content_thinking|>`
+  headers on its own (it was trained on raw web text through the frozen LLM, and the
+  hierarchy prefix replaces the chat context), so reasoning_content is empty and tool
+  calls do not happen; that is a model-quality limit, not a protocol one.
+- Trap hit twice: `pkill -f <pattern>` where the pattern is in the calling shell's own
+  command line kills the shell. Kill by pid (`ps aux | grep "[p]hoton.server"`).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

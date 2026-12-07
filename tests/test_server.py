@@ -237,3 +237,8 @@ def test_admission_control_real_engine_logic():
     eng.seqs["a"].finished = True
     assert eng.reserved_tokens() == 0
     print(PhotonEngine.__mro__)
+
+
+def test_completions_token_id_prompt(client):
+    r = client.post("/v1/completions", json={"prompt": [100, 200, 300], "max_tokens": 16})
+    assert r.status_code == 200 and r.json()["usage"]["prompt_tokens"] == 3
