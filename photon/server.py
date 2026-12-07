@@ -3,13 +3,18 @@
   .venv/bin/python -m photon.server --adapter models/photon-ink16x4-s1700 --port 8001
 
 Endpoints: GET /v1/models, POST /v1/completions, POST /v1/chat/completions,
-POST /v1/responses (all with ``"stream": true`` support), GET /health, GET /stats.
+POST /v1/responses (all with ``"stream": true``), GET /health, GET /stats.
+
 Extra request fields: ``"mode": "rec" | "hier"`` (default rec);
 ``"chat_template_kwargs": {"reasoning_effort": 0.0 | "low" | ...}`` (the knob
-Inkling's template reads; ``reasoning: {"effort": ...}`` on /v1/responses maps to
-it). Inkling always thinks first and starts its answer at ``<|content_text|>``;
-the server splits the stream there: chat completions get ``reasoning_content``
-(vLLM style), responses get a ``reasoning`` output item before the message.
+Inkling's template reads; ``reasoning: {"effort": ...}`` on /v1/responses maps
+to it). Reasoning and tool calls are parsed from Inkling's typed blocks
+(``photon/inkling_format.py``, the equivalent of vLLM's ``--reasoning-parser
+inkling --tool-call-parser inkling``): chat completions return
+``reasoning_content`` and ``tool_calls``; Responses return ``reasoning``,
+``message`` and ``function_call`` items. ``tools`` are rendered by the chat
+template; ``tool_choice`` is accepted but not enforced (no grammar
+constraint in this engine).
 
 One background thread owns the engine and steps it continuously; HTTP handlers
 hand prompts in through a queue and read token deltas back through per-request
@@ -32,6 +37,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .engine import GenParams, PhotonEngine
+from .inkling_format import Incremental, Parser
 
 app = FastAPI(title="photon")
 ENGINE: PhotonEngine | None = None
@@ -40,8 +46,11 @@ STREAMS: dict[str, queue.Queue] = {}
 LOCK = threading.Lock()
 STATS = {"requests": 0, "generated_tokens": 0, "started": time.time()}
 MODEL_NAME = "photon"
+RESPONSES: dict[str, list[dict]] = {}          # response id -> conversation (for previous_response_id)
+RESPONSES_MAX = 256
 
 
+# ----------------------------------------------------------------------------- engine thread
 def engine_loop():
     eng = ENGINE
     while True:
@@ -75,6 +84,16 @@ def submit(ids: list[int], params: GenParams) -> tuple[str, queue.Queue]:
     return req_id, q
 
 
+async def collect(q: queue.Queue):
+    loop = asyncio.get_event_loop()
+    while True:
+        item = await loop.run_in_executor(None, q.get)
+        yield item
+        if item[1]:
+            return
+
+
+# ----------------------------------------------------------------------------- request helpers
 def params_from(body: dict) -> GenParams:
     tok = ENGINE.tokenizer
     stops = []
@@ -85,26 +104,127 @@ def params_from(body: dict) -> GenParams:
         ids = tok.encode(s, add_special_tokens=False)
         if len(ids) == 1:
             stops.append(ids[0])
-    return GenParams(max_tokens=int(body.get("max_tokens") or body.get("max_output_tokens") or 256), temperature=float(body.get("temperature", 0.0)),
-                     top_p=float(body.get("top_p", 1.0)), top_k=int(body.get("top_k", -1)),
-                     seed=body.get("seed"), stop_token_ids=stops, ignore_eos=bool(body.get("ignore_eos", False)),
-                     mode=body.get("mode", "rec"))
+    return GenParams(max_tokens=int(body.get("max_tokens") or body.get("max_output_tokens") or 256),
+                     temperature=float(body.get("temperature", 0.0)), top_p=float(body.get("top_p", 1.0)),
+                     top_k=int(body.get("top_k", -1)), seed=body.get("seed"), stop_token_ids=stops,
+                     ignore_eos=bool(body.get("ignore_eos", False)), mode=body.get("mode", "rec"))
 
 
-async def collect(q: queue.Queue):
-    """Async generator over (new_ids, finished, reason) from a worker queue."""
-    loop = asyncio.get_event_loop()
-    while True:
-        item = await loop.run_in_executor(None, q.get)
-        yield item
-        if item[1]:
-            return
+def template_kwargs(body: dict) -> dict:
+    kw = dict(body.get("chat_template_kwargs") or {})
+    effort = (body.get("reasoning") or {}).get("effort")
+    if effort is not None and "reasoning_effort" not in kw:
+        kw["reasoning_effort"] = effort
+    return kw
+
+
+def canonical_messages(messages: list[dict]) -> list[dict]:
+    """The template wants tool-call arguments as objects, not JSON strings."""
+    out = []
+    for m in messages:
+        m = dict(m)
+        if m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                tc = json.loads(json.dumps(tc))
+                fn = tc.get("function", {})
+                if isinstance(fn.get("arguments"), str):
+                    try:
+                        fn["arguments"] = json.loads(fn["arguments"] or "{}")
+                    except json.JSONDecodeError:
+                        fn["arguments"] = {"input": fn["arguments"]}
+                calls.append(tc)
+            m["tool_calls"] = calls
+        out.append(m)
+    return out
+
+
+def render(messages: list[dict], body: dict, tools: list[dict] | None) -> list[int]:
+    tok = ENGINE.tokenizer
+    kw = template_kwargs(body)
+    if tools:
+        kw["tools"] = tools
+    return list(tok.apply_chat_template(canonical_messages(messages), add_generation_prompt=True, tokenize=True,
+                                        return_dict=True, **kw)["input_ids"])
+
+
+def chat_tools(body: dict) -> list[dict] | None:
+    return body.get("tools") or None
+
+
+def responses_tools(body: dict) -> list[dict] | None:
+    """Responses tools ({type, name, description, parameters}) -> chat format."""
+    tools = []
+    for t in body.get("tools") or []:
+        if t.get("type") != "function":
+            continue                                   # built-in tools are not supported
+        if "function" in t:
+            tools.append(t)
+        else:
+            tools.append({"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters")
+                                                           if k in t}})
+    return tools or None
+
+
+def responses_messages(body: dict) -> list[dict]:
+    """Responses ``input`` (+ ``instructions``, ``previous_response_id``) -> chat messages."""
+    msgs: list[dict] = []
+    prev = body.get("previous_response_id")
+    if prev:
+        if prev not in RESPONSES:
+            raise HTTPException(404, f"previous_response_id {prev} not found")
+        msgs += RESPONSES[prev]
+    if body.get("instructions"):
+        msgs.insert(0, {"role": "system", "content": body["instructions"]})
+    inp = body.get("input", "")
+    if isinstance(inp, str):
+        msgs.append({"role": "user", "content": inp})
+        return msgs
+    for item in inp:
+        kind = item.get("type", "message")
+        if kind == "message":
+            content = item.get("content", "")
+            if isinstance(content, list):
+                content = "".join(p.get("text", "") for p in content if p.get("type") in ("input_text", "output_text", "text"))
+            msgs.append({"role": item.get("role", "user"), "content": content})
+        elif kind == "function_call":
+            call = {"id": item.get("call_id") or item.get("id"), "type": "function",
+                    "function": {"name": item["name"], "arguments": item.get("arguments", "{}")}}
+            if msgs and msgs[-1].get("role") == "assistant" and msgs[-1].get("tool_calls") and not msgs[-1].get("content"):
+                msgs[-1]["tool_calls"].append(call)
+            else:
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        elif kind == "function_call_output":
+            out = item.get("output", "")
+            if not isinstance(out, str):
+                out = json.dumps(out, ensure_ascii=False)
+            msgs.append({"role": "tool", "tool_call_id": item.get("call_id"), "content": out})
+        elif kind == "reasoning":
+            continue
+        else:
+            raise HTTPException(400, f"unsupported input item type {kind!r}")
+    return msgs
+
+
+def remember(resp_id: str, messages: list[dict], text: str, calls: list[dict]) -> None:
+    if len(RESPONSES) >= RESPONSES_MAX:
+        RESPONSES.pop(next(iter(RESPONSES)))
+    assistant = {"role": "assistant", "content": text}
+    if calls:
+        assistant["tool_calls"] = [{"id": c["id"], "type": "function",
+                                    "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]
+    RESPONSES[resp_id] = [m for m in messages if m.get("role") != "system"] + [assistant]
 
 
 def sse(obj) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
+def openai_tool_call(c: dict, index: int) -> dict:
+    return {"index": index, "id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+
+
+# ----------------------------------------------------------------------------- misc endpoints
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -121,6 +241,7 @@ async def models():
                                         "meta": {k: v for k, v in ENGINE.meta.items() if k != "photon"}}]}
 
 
+# ----------------------------------------------------------------------------- completions
 @app.post("/v1/completions")
 async def completions(request: Request):
     body = await request.json()
@@ -146,249 +267,194 @@ async def completions(request: Request):
     async for new, finished, r in collect(q):
         out += new; reason = r
     return JSONResponse({"id": req_id, "object": "text_completion", "created": created, "model": MODEL_NAME,
-                         "choices": [{"index": 0, "text": tok.decode(out, skip_special_tokens=True),
-                                      "finish_reason": reason}],
-                         "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out),
-                                   "total_tokens": len(ids) + len(out)}})
+                         "choices": [{"index": 0, "text": tok.decode(out, skip_special_tokens=True), "finish_reason": reason}],
+                         "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out), "total_tokens": len(ids) + len(out)}})
 
 
+# ----------------------------------------------------------------------------- chat completions
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     body = await request.json()
-    tok = ENGINE.tokenizer
-    ids = list(tok.apply_chat_template(body["messages"], add_generation_prompt=True, tokenize=True, return_dict=True,
-                                       **template_kwargs(body))["input_ids"])
+    ids = render(body["messages"], body, chat_tools(body))
     params = params_from(body)
     req_id, q = submit(ids, params)
     created = int(time.time())
+    parser = Parser(ENGINE.tokenizer, ids)
+
+    def chunk(delta, finish=None):
+        return sse({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
     if body.get("stream"):
         async def gen():
-            split = Split(tok, ids)
-            yield sse({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
-                       "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+            yield chunk({"role": "assistant", "content": ""})
+            n_calls = 0
             async for new, finished, reason in collect(q):
-                r_text, text = split.feed(new)
-                if r_text or text or finished:
-                    delta = {}
-                    if r_text:
-                        delta["reasoning_content"] = r_text
-                    if text:
-                        delta["content"] = text
-                    yield sse({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
-                               "choices": [{"index": 0, "delta": delta, "finish_reason": reason if finished else None}]})
+                events = parser.feed(new) + (parser.finish() if finished else [])
+                for kind, payload in events:
+                    if kind == "reasoning":
+                        yield chunk({"reasoning_content": payload})
+                    elif kind == "text":
+                        yield chunk({"content": payload})
+                    else:
+                        yield chunk({"tool_calls": [openai_tool_call(payload, n_calls)]}); n_calls += 1
+                if finished:
+                    yield chunk({}, "tool_calls" if parser.tool_calls else reason)
             yield "data: [DONE]\n\n"
         return StreamingResponse(gen(), media_type="text/event-stream")
-    split = Split(tok, ids)
+
     r_all, t_all, n_out, reason = "", "", 0, None
     async for new, finished, r in collect(q):
-        a, b = split.feed(new); r_all += a; t_all += b; n_out += len(new); reason = r
+        n_out += len(new); reason = r
+        for kind, payload in parser.feed(new) + (parser.finish() if finished else []):
+            if kind == "reasoning":
+                r_all += payload
+            elif kind == "text":
+                t_all += payload
+    msg = {"role": "assistant", "content": t_all or None, "reasoning_content": r_all or None}
+    if parser.tool_calls:
+        msg["tool_calls"] = [openai_tool_call(c, i) for i, c in enumerate(parser.tool_calls)]
     return JSONResponse({"id": req_id, "object": "chat.completion", "created": created, "model": MODEL_NAME,
-                         "choices": [{"index": 0, "message": {"role": "assistant", "content": t_all,
-                                                              "reasoning_content": r_all or None},
-                                      "finish_reason": reason}],
-                         "usage": {"prompt_tokens": len(ids), "completion_tokens": n_out,
-                                   "total_tokens": len(ids) + n_out,
-                                   "completion_tokens_details": {"reasoning_tokens": split.n_reasoning}}})
+                         "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if parser.tool_calls else reason}],
+                         "usage": {"prompt_tokens": len(ids), "completion_tokens": n_out, "total_tokens": len(ids) + n_out,
+                                   "completion_tokens_details": {"reasoning_tokens": parser.n_reasoning}}})
 
 
+# ----------------------------------------------------------------------------- responses
 @app.post("/v1/responses")
 async def responses(request: Request):
     body = await request.json()
-    tok = ENGINE.tokenizer
     messages = responses_messages(body)
-    ids = list(tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                       **template_kwargs(body))["input_ids"])
+    ids = render(messages, body, responses_tools(body))
     params = params_from(body)
     req_id, q = submit(ids, params)
     resp_id = "resp_" + req_id[5:]
     created = int(time.time())
+    parser = Parser(ENGINE.tokenizer, ids)
 
-    def envelope(status, output, n_out, n_reason):
+    def envelope(status, output, n_out):
         return {"id": resp_id, "object": "response", "created_at": created, "status": status, "model": MODEL_NAME,
-                "output": output, "parallel_tool_calls": False, "tool_choice": "none", "tools": [],
-                "temperature": params.temperature, "top_p": params.top_p, "max_output_tokens": params.max_tokens,
-                "previous_response_id": body.get("previous_response_id"), "instructions": body.get("instructions"),
-                "reasoning": body.get("reasoning"), "metadata": body.get("metadata") or {},
+                "output": output, "parallel_tool_calls": True, "tool_choice": body.get("tool_choice", "auto"),
+                "tools": body.get("tools") or [], "temperature": params.temperature, "top_p": params.top_p,
+                "max_output_tokens": params.max_tokens, "previous_response_id": body.get("previous_response_id"),
+                "instructions": body.get("instructions"), "reasoning": body.get("reasoning"),
+                "metadata": body.get("metadata") or {},
                 "usage": {"input_tokens": len(ids), "output_tokens": n_out, "total_tokens": len(ids) + n_out,
                           "input_tokens_details": {"cached_tokens": 0},
-                          "output_tokens_details": {"reasoning_tokens": n_reason}}}
+                          "output_tokens_details": {"reasoning_tokens": parser.n_reasoning}}}
 
-    def items(r_text, text):
-        out = []
-        if r_text:
-            out.append({"id": "rs_" + req_id[5:], "type": "reasoning", "status": "completed", "summary": [],
-                        "content": [{"type": "reasoning_text", "text": r_text}]})
-        out.append({"id": "msg_" + req_id[5:], "type": "message", "role": "assistant", "status": "completed",
-                    "content": [{"type": "output_text", "text": text, "annotations": [], "logprobs": []}]})
-        return out
+    def fc_item(c, status="completed"):
+        return {"id": "fc_" + c["id"][5:], "type": "function_call", "status": status, "call_id": c["id"],
+                "name": c["name"], "arguments": c["arguments"]}
+
+    # Output items in generation order. A reasoning item precedes the message; function calls follow
+    # the message if there was any text, otherwise stand alone.
+    class Items:
+        def __init__(self):
+            self.items: list[dict] = []
+            self.reasoning = self.message = None
+
+        def add_reasoning(self, text):
+            if self.reasoning is None:
+                self.reasoning = {"id": "rs_" + req_id[5:], "type": "reasoning", "status": "completed", "summary": [],
+                                  "content": [{"type": "reasoning_text", "text": ""}]}
+                self.items.append(self.reasoning)
+            self.reasoning["content"][0]["text"] += text
+
+        def add_text(self, text):
+            if self.message is None:
+                self.message = {"id": "msg_" + req_id[5:], "type": "message", "role": "assistant", "status": "completed",
+                                "content": [{"type": "output_text", "text": "", "annotations": [], "logprobs": []}]}
+                self.items.append(self.message)
+            self.message["content"][0]["text"] += text
+
+        def add_call(self, c):
+            self.items.append(fc_item(c))
 
     if not body.get("stream"):
-        split = Split(tok, ids)
-        r_all, t_all, n_out = "", "", 0
+        items, n_out = Items(), 0
         async for new, finished, r in collect(q):
-            a, b = split.feed(new); r_all += a; t_all += b; n_out += len(new)
-        remember(resp_id, messages, t_all)
-        return JSONResponse(envelope("completed", items(r_all, t_all), n_out, split.n_reasoning))
+            n_out += len(new)
+            for kind, payload in parser.feed(new) + (parser.finish() if finished else []):
+                {"reasoning": items.add_reasoning, "text": items.add_text, "tool_call": items.add_call}[kind](payload)
+        text = items.message["content"][0]["text"] if items.message else ""
+        remember(resp_id, messages, text, parser.tool_calls)
+        return JSONResponse(envelope("completed", items.items, n_out))
 
     async def gen():
-        seq = [0]
+        seq_no = [0]
 
         def ev(kind, **fields):
-            seq[0] += 1
-            return f"event: {kind}\ndata: {json.dumps({'type': kind, 'sequence_number': seq[0], **fields}, ensure_ascii=False)}\n\n"
+            seq_no[0] += 1
+            return f"event: {kind}\ndata: {json.dumps({'type': kind, 'sequence_number': seq_no[0], **fields}, ensure_ascii=False)}\n\n"
 
-        yield ev("response.created", response=envelope("in_progress", [], 0, 0))
-        yield ev("response.in_progress", response=envelope("in_progress", [], 0, 0))
-        split = Split(tok, ids)
-        r_all, t_all, n_out = "", "", 0
+        yield ev("response.created", response=envelope("in_progress", [], 0))
+        yield ev("response.in_progress", response=envelope("in_progress", [], 0))
+        items, n_out = Items(), 0
+        open_kind, out_index = None, -1          # the item currently streaming: "reasoning" | "text"
         rs_id, msg_id = "rs_" + req_id[5:], "msg_" + req_id[5:]
-        rs_open = msg_open = False
-        out_index = 0
 
-        def open_reasoning():
-            nonlocal rs_open, out_index
-            rs_open = True
-            return (ev("response.output_item.added", output_index=out_index,
-                       item={"id": rs_id, "type": "reasoning", "status": "in_progress", "summary": [], "content": []})
-                    + ev("response.reasoning_text.delta", item_id=rs_id, output_index=out_index, content_index=0, delta=""))
-
-        def close_reasoning():
-            nonlocal rs_open, out_index
-            rs_open = False
-            s = (ev("response.reasoning_text.done", item_id=rs_id, output_index=out_index, content_index=0, text=r_all)
-                 + ev("response.output_item.done", output_index=out_index,
-                      item={"id": rs_id, "type": "reasoning", "status": "completed", "summary": [],
-                            "content": [{"type": "reasoning_text", "text": r_all}]}))
-            out_index += 1
+        def close_open():
+            nonlocal open_kind
+            if open_kind == "reasoning":
+                text = items.reasoning["content"][0]["text"]
+                s = ev("response.reasoning_text.done", item_id=rs_id, output_index=out_index, content_index=0, text=text)
+                s += ev("response.output_item.done", output_index=out_index, item=items.reasoning)
+            elif open_kind == "text":
+                text = items.message["content"][0]["text"]
+                s = ev("response.output_text.done", item_id=msg_id, output_index=out_index, content_index=0, text=text, logprobs=[])
+                s += ev("response.content_part.done", item_id=msg_id, output_index=out_index, content_index=0,
+                        part={"type": "output_text", "text": text, "annotations": []})
+                s += ev("response.output_item.done", output_index=out_index, item=items.message)
+            else:
+                s = ""
+            open_kind = None
             return s
 
-        def open_message():
-            nonlocal msg_open
-            msg_open = True
-            return (ev("response.output_item.added", output_index=out_index,
-                       item={"id": msg_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []})
-                    + ev("response.content_part.added", item_id=msg_id, output_index=out_index, content_index=0,
-                         part={"type": "output_text", "text": "", "annotations": []}))
-
         async for new, finished, reason in collect(q):
-            a, b = split.feed(new); n_out += len(new)
-            if a:
-                if not rs_open:
-                    yield open_reasoning()
-                r_all += a
-                yield ev("response.reasoning_text.delta", item_id=rs_id, output_index=out_index, content_index=0, delta=a)
-            if b:
-                if rs_open:
-                    yield close_reasoning()
-                if not msg_open:
-                    yield open_message()
-                t_all += b
-                yield ev("response.output_text.delta", item_id=msg_id, output_index=out_index, content_index=0,
-                         delta=b, logprobs=[])
-        if rs_open:
-            yield close_reasoning()
-        if not msg_open:
-            yield open_message()
-        yield ev("response.output_text.done", item_id=msg_id, output_index=out_index, content_index=0, text=t_all, logprobs=[])
-        yield ev("response.content_part.done", item_id=msg_id, output_index=out_index, content_index=0,
-                 part={"type": "output_text", "text": t_all, "annotations": []})
-        yield ev("response.output_item.done", output_index=out_index,
-                 item={"id": msg_id, "type": "message", "role": "assistant", "status": "completed",
-                       "content": [{"type": "output_text", "text": t_all, "annotations": []}]})
-        remember(resp_id, messages, t_all)
-        yield ev("response.completed", response=envelope("completed", items(r_all, t_all), n_out, split.n_reasoning))
+            n_out += len(new)
+            for kind, payload in parser.feed(new) + (parser.finish() if finished else []):
+                if kind == "reasoning":
+                    if open_kind != "reasoning":
+                        yield close_open()
+                        out_index += 1; open_kind = "reasoning"; items.add_reasoning("")
+                        yield ev("response.output_item.added", output_index=out_index,
+                                 item={**items.reasoning, "status": "in_progress"})
+                    items.add_reasoning(payload)
+                    yield ev("response.reasoning_text.delta", item_id=rs_id, output_index=out_index, content_index=0, delta=payload)
+                elif kind == "text":
+                    if open_kind != "text":
+                        yield close_open()
+                        out_index += 1; open_kind = "text"; items.add_text("")
+                        yield ev("response.output_item.added", output_index=out_index,
+                                 item={**items.message, "status": "in_progress", "content": []})
+                        yield ev("response.content_part.added", item_id=msg_id, output_index=out_index, content_index=0,
+                                 part={"type": "output_text", "text": "", "annotations": []})
+                    items.add_text(payload)
+                    yield ev("response.output_text.delta", item_id=msg_id, output_index=out_index, content_index=0,
+                             delta=payload, logprobs=[])
+                else:
+                    yield close_open()
+                    out_index += 1
+                    items.add_call(payload)
+                    item = fc_item(payload)
+                    yield ev("response.output_item.added", output_index=out_index, item={**item, "status": "in_progress", "arguments": ""})
+                    yield ev("response.function_call_arguments.delta", item_id=item["id"], output_index=out_index, delta=payload["arguments"])
+                    yield ev("response.function_call_arguments.done", item_id=item["id"], output_index=out_index, arguments=payload["arguments"])
+                    yield ev("response.output_item.done", output_index=out_index, item=item)
+        yield close_open()
+        if not items.items:                          # nothing at all: still emit an empty message
+            out_index += 1; items.add_text("")
+            yield ev("response.output_item.added", output_index=out_index, item=items.message)
+            yield ev("response.output_item.done", output_index=out_index, item=items.message)
+        text = items.message["content"][0]["text"] if items.message else ""
+        remember(resp_id, messages, text, parser.tool_calls)
+        yield ev("response.completed", response=envelope("completed", items.items, n_out))
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
-THINKING_ID, TEXT_ID = 200008, 200004          # <|content_thinking|>, <|content_text|>
-RESPONSES: dict[str, list[dict]] = {}          # response id -> conversation (for previous_response_id)
-RESPONSES_MAX = 256
-
-
-class Split:
-    """Route token deltas into a reasoning channel and a text channel.
-
-    Starts in reasoning if the prompt ends with <|content_thinking|> (what the chat template
-    emits), switches to text at the first <|content_text|>. Returns (reasoning_delta, text_delta).
-    """
-
-    def __init__(self, tok, prompt_ids):
-        self.reason, self.text = Incremental(tok), Incremental(tok)
-        self.in_reasoning = bool(prompt_ids) and prompt_ids[-1] == THINKING_ID
-        self.n_reasoning = 0
-
-    def feed(self, new: list[int]) -> tuple[str, str]:
-        r_out, t_out = "", ""
-        for t in new:
-            if self.in_reasoning:
-                if t == TEXT_ID:
-                    self.in_reasoning = False
-                    continue
-                self.n_reasoning += 1
-                r_out += self.reason.feed([t])
-            else:
-                if t == THINKING_ID:
-                    self.in_reasoning = True
-                    continue
-                t_out += self.text.feed([t])
-        return r_out, t_out
-
-
-def remember(resp_id: str, messages: list[dict], answer: str) -> None:
-    if len(RESPONSES) >= RESPONSES_MAX:
-        RESPONSES.pop(next(iter(RESPONSES)))
-    RESPONSES[resp_id] = messages + [{"role": "assistant", "content": answer}]
-
-
-def responses_messages(body: dict) -> list[dict]:
-    """Responses-API ``input`` (+ ``instructions``, ``previous_response_id``) -> chat messages."""
-    msgs: list[dict] = []
-    prev = body.get("previous_response_id")
-    if prev:
-        if prev not in RESPONSES:
-            raise HTTPException(404, f"previous_response_id {prev} not found")
-        msgs += RESPONSES[prev]
-    if body.get("instructions"):
-        msgs.insert(0, {"role": "system", "content": body["instructions"]})
-    inp = body.get("input", "")
-    if isinstance(inp, str):
-        msgs.append({"role": "user", "content": inp})
-    else:
-        for item in inp:
-            if item.get("type", "message") != "message":
-                continue                                   # tool calls etc. are not supported
-            content = item.get("content", "")
-            if isinstance(content, list):
-                content = "".join(part.get("text", "") for part in content
-                                  if part.get("type") in ("input_text", "output_text", "text"))
-            msgs.append({"role": item.get("role", "user"), "content": content})
-    return msgs
-
-
-def template_kwargs(body: dict) -> dict:
-    kw = dict(body.get("chat_template_kwargs") or {})
-    effort = (body.get("reasoning") or {}).get("effort")
-    if effort is not None and "reasoning_effort" not in kw:
-        kw["reasoning_effort"] = effort
-    return kw
-
-
-class Incremental:
-    """Detokenise a growing id list without emitting partial multi-byte characters."""
-
-    def __init__(self, tok):
-        self.tok, self.ids, self.done = tok, [], 0
-
-    def feed(self, new: list[int]) -> str:
-        self.ids += new
-        text = self.tok.decode(self.ids, skip_special_tokens=True)
-        if text.endswith("\ufffd"):
-            return ""
-        out, self.done = text[self.done:], len(text)
-        return out
-
-
+# ----------------------------------------------------------------------------- main
 def main():
     global ENGINE, MODEL_NAME
     ap = argparse.ArgumentParser()
@@ -400,11 +466,9 @@ def main():
     ap.add_argument("--served-model-name", default="photon")
     args = ap.parse_args()
     MODEL_NAME = args.served_model_name
-    ENGINE = PhotonEngine.from_adapter(args.adapter, max_num_seqs=args.max_num_seqs,
-                                       kv_headroom_gib=args.kv_headroom_gib)
+    ENGINE = PhotonEngine.from_adapter(args.adapter, max_num_seqs=args.max_num_seqs, kv_headroom_gib=args.kv_headroom_gib)
     threading.Thread(target=engine_loop, daemon=True, name="photon-engine").start()
-    print(f"photon server: adapter {args.adapter} (step {ENGINE.meta.get('step')}), base {ENGINE.meta['base_model']}",
-          flush=True)
+    print(f"photon server: adapter {args.adapter} (step {ENGINE.meta.get('step')}), base {ENGINE.meta['base_model']}", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

@@ -46,6 +46,7 @@ photon/
                    per-sequence API (init_state / token_prefix / push_tokens)
   export.py        adapter directory: hierarchy weights + config, base model referenced, never re-quantised
   engine.py        PhotonEngine: continuous scheduler, one vLLM request per token chunk, hierarchy per sequence
+  inkling_format.py Inkling block parser (reasoning / text / tool-call blocks) = vLLM's inkling reasoning+tool parsers
   server.py        OpenAI-compatible HTTP server (/v1/completions, /v1/chat/completions, /v1/responses, streaming)
   data.py          tokenised packed text (fineweb-edu en + fineweb-2 ja, wikitext)
   progress.py      progress bar + ETA lines for every long-running script
@@ -85,9 +86,18 @@ curl localhost:8001/v1/responses -d '{"model":"photon","input":"Hi","max_output_
 -> the template's `reasoning_effort`, SSE events `response.created` ...
 `response.reasoning_text.delta` / `response.output_text.delta` ...
 `response.completed`); `../transformers/responses.py` works against it
-unchanged. Inkling's thinking (everything before `<|content_text|>`) is returned
-as a `reasoning` output item / `reasoning_content`, the answer as the message.
-Protocol tests with a fake engine: `tests/test_server.py`.
+unchanged.
+
+Reasoning and tool calls: Inkling emits typed blocks
+(`<|message_model|>[name]<|content_thinking|>|<|content_text|>|<|content_invoke_tool_json|> ... <|end_message|>`).
+`photon/inkling_format.py` parses them incrementally — the same job as vLLM's
+`--reasoning-parser inkling --tool-call-parser inkling`. Chat completions
+return `reasoning_content` + `tool_calls` (finish_reason `tool_calls`), accept
+`tools` and tool-result messages; Responses return `reasoning` / `message` /
+`function_call` items, accept Responses-style `tools`, `function_call` and
+`function_call_output` input items. `tool_choice` is accepted but not
+enforced (no grammar-constrained decoding in this engine). Parser and
+protocol tests with a fake engine and the real tokenizer: `tests/test_server.py`.
 
 The adapter directory holds only the hierarchy (~0.4 GB bf16) and a reference
 (symlink) to the untouched base checkpoint. vLLM loads the base in its shipped

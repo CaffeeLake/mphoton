@@ -1,58 +1,108 @@
-"""Server protocol tests with a fake engine (no GPU): chat / completions / responses, streaming,
-reasoning split, previous_response_id chaining."""
+"""Inkling block parser + server protocol tests with a fake engine (no GPU, real tokenizer)."""
 import json
 import threading
-import types
 
 import pytest
-import torch
 
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
+from transformers import AutoTokenizer
 
+from photon import inkling_format as F
 from photon import server
-from photon.engine import GenParams
+from photon.inkling_format import Parser
 
 MODEL = "../Inkling-2-Mini-Uncensored-V1"
-THINK, TEXT, EOS = 200008, 200004, 200006
 
 
-class FakeTok:
-    """Tiny stand-in: ids are codepoints; specials decode to ''."""
-    eos_token_id = EOS
-
-    def encode(self, s, add_special_tokens=True):
-        return [ord(c) for c in s]
-
-    def decode(self, ids, skip_special_tokens=True):
-        return "".join(chr(i) for i in ids if i < 200000)
-
-    def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=True, return_dict=True, **kw):
-        text = "\n".join(f"{m['role']}:{m['content']}" for m in messages)
-        ids = self.encode(text) + [THINK]
-        self.last_kwargs = kw
-        return {"input_ids": ids}
+@pytest.fixture(scope="module")
+def tok():
+    return AutoTokenizer.from_pretrained(MODEL)
 
 
+def enc(tok, s):
+    return tok.encode(s, add_special_tokens=False)
+
+
+def script(tok, reasoning="let me think", text="hello", calls=()):
+    """Token ids of a model turn exactly as the chat template renders assistant turns."""
+    ids = []
+    if reasoning:
+        ids += [F.MESSAGE_MODEL, F.CONTENT_THINKING] + enc(tok, reasoning) + [F.END_MESSAGE]
+    if text:
+        ids += [F.MESSAGE_MODEL, F.CONTENT_TEXT] + enc(tok, text) + [F.END_MESSAGE]
+    for name, args in calls:
+        body = json.dumps({"name": name, "args": args}, separators=(",", ":"))
+        ids += [F.MESSAGE_MODEL] + enc(tok, name) + [F.CONTENT_INVOKE_TOOL_JSON] + enc(tok, body) + [F.END_MESSAGE]
+    return ids + [F.CONTENT_MODEL_END_SAMPLING]
+
+
+# ----------------------------------------------------------------------------- parser
+def test_parser_blocks_and_tool_calls(tok):
+    ids = script(tok, "think 考える", "hi 世界", [("get_weather", {"city": "SF", "n": 2})])
+    p = Parser(tok)
+    events = []
+    for i in range(0, len(ids), 3):                     # arbitrary chunking
+        events += p.feed(ids[i:i + 3])
+    events += p.finish()
+    assert "".join(d for k, d in events if k == "reasoning") == "think 考える"
+    assert "".join(d for k, d in events if k == "text") == "hi 世界"
+    calls = [d for k, d in events if k == "tool_call"]
+    assert len(calls) == 1 and calls[0]["name"] == "get_weather"
+    assert json.loads(calls[0]["arguments"]) == {"city": "SF", "n": 2}
+    assert p.n_reasoning == len(enc(tok, "think 考える"))
+
+
+def test_parser_matches_template_rendering(tok):
+    """The template's own rendering of an assistant tool call parses back to the same call."""
+    msgs = [{"role": "user", "content": "hi"},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
+                                                  "function": {"name": "f", "arguments": {"a": [1, 2], "b": "x"}}}]}]
+    full = tok.apply_chat_template(msgs, tokenize=True, return_dict=True)["input_ids"]
+    prompt = tok.apply_chat_template(msgs[:1], add_generation_prompt=True, tokenize=True, return_dict=True)["input_ids"]
+    gen = list(full)[len(prompt):]
+    p = Parser(tok, list(prompt))
+    ev = p.feed(gen) + p.finish()
+    calls = [d for k, d in ev if k == "tool_call"]
+    assert len(calls) == 1 and calls[0]["name"] == "f" and json.loads(calls[0]["arguments"]) == {"a": [1, 2], "b": "x"}
+    assert not [d for k, d in ev if k == "text"]
+
+
+def test_parser_prefilled_and_truncated(tok):
+    # prompt already opened a text block (manual prefill) -> bare tokens are text
+    p = Parser(tok, [F.MESSAGE_MODEL, F.CONTENT_TEXT])
+    assert "".join(d for k, d in p.feed(enc(tok, "yo")) if k == "text") == "yo"
+    # tool block cut by max_tokens is still reported on finish
+    p = Parser(tok)
+    p.feed([F.MESSAGE_MODEL] + enc(tok, "f") + [F.CONTENT_INVOKE_TOOL_JSON] + enc(tok, '{"name":"f","args":{"a":1}}'))
+    calls = [d for k, d in p.finish() if k == "tool_call"]
+    assert calls and json.loads(calls[0]["arguments"]) == {"a": 1}
+
+
+# ----------------------------------------------------------------------------- fake engine
 class FakeSeq:
     def __init__(self, params):
-        self.params, self.finish_reason, self.generated = params, None, []
+        self.params, self.finish_reason = params, None
 
 
 class FakeEngine:
-    """Emits 'think' as reasoning, then <|content_text|>, then the prompt tail echoed back, then EOS."""
+    """Replays a scripted model turn; the user text decides which script."""
 
-    def __init__(self):
-        self.tokenizer = FakeTok()
-        self.seqs = {}
-        self.meta = {"base_model": "fake", "step": 0}
-        self.scripts = {}
+    def __init__(self, tok):
+        self.tokenizer, self.seqs, self.scripts, self.meta = tok, {}, {}, {"base_model": "fake", "step": 0}
+        self.last_prompt = None
 
     def add_request(self, ids, params, req_id):
+        self.last_prompt = list(ids)
         self.seqs[req_id] = FakeSeq(params)
-        prompt_tail = ids[-6:-1]
-        script = [ord(c) for c in "think"] + [TEXT] + prompt_tail + [EOS]
-        self.scripts[req_id] = script[: params.max_tokens]
+        text = self.tokenizer.decode(ids)
+        if "WEATHER" in text:
+            s = script(self.tokenizer, "need a tool", "", [("get_weather", {"city": "SF"})])
+        elif "TWO" in text:
+            s = script(self.tokenizer, "", "two calls", [("a", {"x": 1}), ("b", {"y": "z"})])
+        else:
+            s = script(self.tokenizer, "let me think", "hello world")
+        self.scripts[req_id] = s[: params.max_tokens]
 
     def has_unfinished(self):
         return bool(self.scripts)
@@ -64,7 +114,7 @@ class FakeEngine:
             fin = not self.scripts[rid]
             if fin:
                 del self.scripts[rid]
-                self.seqs[rid].finish_reason = "stop" if new and new[-1] == EOS else "length"
+                self.seqs[rid].finish_reason = "stop" if new and new[-1] == F.CONTENT_MODEL_END_SAMPLING else "length"
             events.append((rid, new, fin))
         return events
 
@@ -73,62 +123,92 @@ class FakeEngine:
 
 
 @pytest.fixture(scope="module")
-def client():
-    server.ENGINE = FakeEngine()
+def client(tok):
+    server.ENGINE = FakeEngine(tok)
     threading.Thread(target=server.engine_loop, daemon=True).start()
     return TestClient(server.app)
 
 
-def test_chat_nonstream(client):
-    r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hello"}],
-                                                  "max_tokens": 50, "chat_template_kwargs": {"reasoning_effort": 0.0}})
-    d = r.json()
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "w",
+                                           "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+
+
+def test_chat_reasoning_and_text(client):
+    d = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hello"}], "max_tokens": 64,
+                                                  "chat_template_kwargs": {"reasoning_effort": 0.0}}).json()
     msg = d["choices"][0]["message"]
-    assert msg["reasoning_content"] == "think"
-    assert msg["content"] == "hello"
+    assert msg["reasoning_content"] == "let me think" and msg["content"] == "hello world"
     assert d["choices"][0]["finish_reason"] == "stop"
-    assert d["usage"]["completion_tokens_details"]["reasoning_tokens"] == 5
-    assert server.ENGINE.tokenizer.last_kwargs == {"reasoning_effort": 0.0}
+    assert d["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0
+    assert "Thinking effort level: 0" in server.ENGINE.tokenizer.decode(server.ENGINE.last_prompt)
 
 
-def test_responses_nonstream_and_chain(client):
-    r = client.post("/v1/responses", json={"input": "hello", "instructions": "be brief",
-                                           "reasoning": {"effort": "low"}, "max_output_tokens": 50})
-    d = r.json()
-    assert d["object"] == "response" and d["status"] == "completed"
-    kinds = [o["type"] for o in d["output"]]
-    assert kinds == ["reasoning", "message"]
-    assert d["output"][0]["content"][0]["text"] == "think"
-    assert d["output"][1]["content"][0]["text"] == "hello"
-    assert d["usage"]["output_tokens_details"]["reasoning_tokens"] == 5
-    assert server.ENGINE.tokenizer.last_kwargs == {"reasoning_effort": "low"}
-    # chaining: previous conversation is replayed into the template
-    r2 = client.post("/v1/responses", json={"input": [{"role": "user", "content": [{"type": "input_text", "text": "again"}]}],
-                                            "previous_response_id": d["id"], "max_output_tokens": 50})
-    assert r2.status_code == 200
-    assert r2.json()["output"][-1]["content"][0]["text"] == "again"
+def test_chat_tool_call_roundtrip(client, tok):
+    d = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "WEATHER?"}], "tools": TOOLS,
+                                                  "max_tokens": 64}).json()
+    ch = d["choices"][0]
+    assert ch["finish_reason"] == "tool_calls" and ch["message"]["content"] is None
+    call = ch["message"]["tool_calls"][0]
+    assert call["function"]["name"] == "get_weather" and json.loads(call["function"]["arguments"]) == {"city": "SF"}
+    assert "tool_declare" in tok.decode(server.ENGINE.last_prompt)
+    # second round: assistant tool call (arguments as JSON string) + tool result render without error
+    msgs = [{"role": "user", "content": "WEATHER?"}, ch["message"],
+            {"role": "tool", "tool_call_id": call["id"], "content": "sunny"}]
+    r = client.post("/v1/chat/completions", json={"messages": msgs, "tools": TOOLS, "max_tokens": 64})
+    assert r.status_code == 200
+    rendered = tok.decode(server.ENGINE.last_prompt)
+    assert '<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"SF"}}' in rendered
+    assert "<|message_tool|>get_weather<|content_text|>sunny" in rendered
+
+
+def test_chat_stream_tool_calls(client):
+    with client.stream("POST", "/v1/chat/completions", json={"messages": [{"role": "user", "content": "TWO"}],
+                                                             "stream": True, "max_tokens": 64}) as r:
+        chunks = [json.loads(l[6:]) for l in r.iter_lines() if l.startswith("data: ") and l != "data: [DONE]"]
+    calls = [c["choices"][0]["delta"]["tool_calls"][0] for c in chunks if "tool_calls" in c["choices"][0]["delta"]]
+    assert [c["function"]["name"] for c in calls] == ["a", "b"] and [c["index"] for c in calls] == [0, 1]
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == "two calls"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_responses_nonstream_chain_and_tools(client, tok):
+    d = client.post("/v1/responses", json={"input": "hello", "instructions": "be brief", "reasoning": {"effort": "low"},
+                                           "max_output_tokens": 64}).json()
+    assert d["status"] == "completed" and [o["type"] for o in d["output"]] == ["reasoning", "message"]
+    assert d["output"][0]["content"][0]["text"] == "let me think"
+    assert d["output"][1]["content"][0]["text"] == "hello world"
+    assert "Thinking effort level: 0.2" in tok.decode(server.ENGINE.last_prompt)    # "low" -> template's 0.2
+    # chaining + Responses-style tools + function_call_output round trip
+    rtools = [{"type": "function", "name": "get_weather", "description": "w",
+               "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+    d2 = client.post("/v1/responses", json={"input": "WEATHER?", "previous_response_id": d["id"], "tools": rtools,
+                                            "max_output_tokens": 64}).json()
+    kinds = [o["type"] for o in d2["output"]]
+    assert kinds == ["reasoning", "function_call"], kinds
+    fc = d2["output"][1]
+    assert fc["name"] == "get_weather" and json.loads(fc["arguments"]) == {"city": "SF"} and fc["call_id"].startswith("call_")
+    d3 = client.post("/v1/responses", json={"previous_response_id": d2["id"], "tools": rtools, "max_output_tokens": 64,
+                                            "input": [{"type": "function_call_output", "call_id": fc["call_id"], "output": "sunny"}]})
+    assert d3.status_code == 200
+    rendered = tok.decode(server.ENGINE.last_prompt)
+    assert "<|message_tool|>get_weather<|content_text|>sunny" in rendered and "hello world" in rendered
     assert client.post("/v1/responses", json={"input": "x", "previous_response_id": "resp_nope"}).status_code == 404
 
 
-def test_responses_stream(client):
-    with client.stream("POST", "/v1/responses", json={"input": "hello", "stream": True, "max_output_tokens": 50}) as r:
-        events = []
-        for line in r.iter_lines():
-            if line.startswith("data: "):
-                events.append(json.loads(line[6:]))
+def test_responses_stream_events(client):
+    with client.stream("POST", "/v1/responses", json={"input": "TWO", "stream": True, "max_output_tokens": 64}) as r:
+        events = [json.loads(l[6:]) for l in r.iter_lines() if l.startswith("data: ")]
     kinds = [e["type"] for e in events]
     assert kinds[0] == "response.created" and kinds[-1] == "response.completed"
-    assert "response.reasoning_text.delta" in kinds and "response.output_text.delta" in kinds
-    assert kinds.index("response.reasoning_text.done") < kinds.index("response.output_text.delta")
-    assert "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta") == "hello"
+    assert "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta") == "two calls"
+    assert kinds.count("response.function_call_arguments.done") == 2
+    assert kinds.index("response.output_text.done") < kinds.index("response.function_call_arguments.delta")
     assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
-    final = events[-1]["response"]
-    assert final["output"][1]["content"][0]["text"] == "hello"
+    final = events[-1]["response"]["output"]
+    assert [o["type"] for o in final] == ["message", "function_call", "function_call"]
+    assert [o["output_index"] for o in events if o["type"] == "response.output_item.added"] == [0, 1, 2]
 
 
-def test_completions_stream(client):
-    with client.stream("POST", "/v1/completions", json={"prompt": "abcdefg", "stream": True, "max_tokens": 50}) as r:
-        chunks = [json.loads(l[6:]) for l in r.iter_lines() if l.startswith("data: ") and l != "data: [DONE]"]
-    text = "".join(c["choices"][0]["text"] for c in chunks)
-    assert text == "thinkbcdef"      # raw completions: no split, specials dropped
-    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+def test_completions_raw(client):
+    d = client.post("/v1/completions", json={"prompt": "abc", "max_tokens": 64}).json()
+    assert d["choices"][0]["text"] == "let me thinkhello world"      # raw: specials dropped, no split
