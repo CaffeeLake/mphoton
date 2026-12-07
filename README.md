@@ -64,7 +64,9 @@ tests/             pytest unit tests on a tiny scratch model (CPU)
 ## Quick start
 
 ```
-.venv/bin/python -m pytest tests -q                       # 15 tests, CPU
+uv sync --extra serve --torch-backend=cu130               # pyproject.toml + uv.lock
+.venv/bin/vllm download-kernels                           # flashinfer kernels (not uv-managed)
+.venv/bin/python -m pytest tests -q                       # 26 tests, CPU
 .venv/bin/python scripts/build_data.py                    # ~40M train tokens -> data/cache
 .venv/bin/python train.py --backbone inkling --out runs/ink16x4 --chunks 16,4 --prefix 4,4 \
     --dim 1024 --layers 4 --batch 4 --seq-len 2048 --window-fraction 0.25 --steps 1200

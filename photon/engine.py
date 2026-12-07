@@ -159,7 +159,10 @@ class PhotonEngine:
         stops = list(p.stop_token_ids)
         if not p.ignore_eos and self.eos_token_id is not None and self.eos_token_id not in stops:
             stops.append(self.eos_token_id)
-        sp = self.SamplingParams(max_tokens=n_new, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k,
+        # ignore_eos: suppress EOS inside the chunk (min_tokens), as the lockstep path does, instead of
+        # sampling and ignoring it, which would feed <|content_model_end_sampling|> tokens into the hierarchy
+        sp = self.SamplingParams(max_tokens=n_new, min_tokens=n_new if p.ignore_eos else 0,
+                                 temperature=p.temperature, top_p=p.top_p, top_k=p.top_k,
                                  seed=p.seed, stop_token_ids=stops or None, ignore_eos=p.ignore_eos,
                                  skip_special_tokens=False, detokenize=False)
         sub_id = f"{seq.req_id}/c{len(seq.generated) // self.C1}"

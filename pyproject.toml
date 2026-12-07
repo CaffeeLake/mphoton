@@ -1,0 +1,66 @@
+[project]
+name = "mphoton"
+version = "0.1.0"
+description = "mPHOTON (PHOTON-modoki): verification-only re-implementation of PHOTON (arXiv:2512.20687) on a frozen Inkling-2-Mini"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "torch==2.14.1",
+    "transformers[torch]==5.26.0",
+    "accelerate",
+    "safetensors",
+    "datasets",
+    "numpy",
+    "tqdm",
+    "triton",
+    "psutil",
+    "einops",
+    "openai",
+]
+
+[project.optional-dependencies]
+# Inference / serving. vLLM is a nightly build with the Inkling2Loop model (see AGENTS.md
+# "Backbones"); it is pinned to the exact per-commit wheel that this venv runs. After
+# installing, fetch its JIT kernels (flashinfer etc.) with `vllm download-kernels` -- they
+# are *not* uv-managed packages and are deliberately absent from the lock file.
+serve = [
+    "vllm",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["photon"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+# ---------------------------------------------------------------------------
+# uv. Install (same recipe as ../transformers/requirements.txt):
+#   uv sync --extra serve --torch-backend=cu130
+#   .venv/bin/vllm download-kernels
+# Lock: `uv lock`. The lock resolves against PyPI; the cu130 torch build is selected at install
+# time by --torch-backend, so the lock stays architecture-neutral.
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'", "sys_platform == 'linux' and platform_machine == 'x86_64'"]
+prerelease = "allow"
+# The pinned vLLM nightly declares transformers<5.26.0 and torch==2.14.0; transformers 5.26.0
+# (first release with `inkling2_loop`) and torch 2.14.1 are what tests pass on, so the bounds are
+# overridden. numba (via vllm) wants numpy<2.5; the venv runs 2.5.5 without issue.
+override-dependencies = ["transformers==5.26.0", "torch==2.14.1", "numpy==2.5.5"]
+
+[tool.uv.sources]
+# The nightly index only lists the newest build; this is the exact one used here (commit 66fd3b409).
+vllm = [
+    { url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
+    { url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

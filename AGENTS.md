@@ -7,7 +7,13 @@
 ## Environment
 
 - Python venv: `.venv` (uv-managed, CPython 3.13, aarch64). Run everything with
-  `.venv/bin/python`. Install with `uv pip install --python .venv/bin/python <pkg>`.
+  `.venv/bin/python`. Dependencies are declared in `pyproject.toml` and pinned in
+  `uv.lock`; reproduce with `uv sync --extra serve --torch-backend=cu130` followed by
+  `.venv/bin/vllm download-kernels` (flashinfer JIT caches / cubins come from there, not
+  from uv, and are intentionally absent from the lock). Adding a package: edit
+  `pyproject.toml`, then `uv lock` (`uv pip install` alone leaves the lock stale).
+  vLLM is pinned to a per-commit nightly wheel URL; its `transformers<5.26` / `torch==2.14.0`
+  bounds are overridden in `[tool.uv]` (same recipe as `../transformers/requirements.txt`).
 - torch 2.14.1+cu130, transformers 5.26.0 (has `inkling2_loop`), accelerate,
   safetensors, datasets, pytest.
 - GPU: one NVIDIA GB10 (unified memory, ~121 GiB total). Another process (an
