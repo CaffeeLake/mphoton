@@ -24,10 +24,52 @@ SOURCES = {
     "wikitext": ("Salesforce/wikitext", dict(name="wikitext-103-raw-v1", split="test")),
 }
 
-# chat corpora: (repo, load kwargs, column holding the message list)
+import re as _re
+
+_THINK = _re.compile(r"^\s*<think>\s*(.*?)\s*</think>\s*", _re.S)
+
+
+def _split_think(content: str) -> dict:
+    """'<think>...</think>answer' -> {"content": answer, "reasoning_content": ...}."""
+    m = _THINK.match(content)
+    if not m:
+        return {"content": content}
+    return {"content": content[m.end():], "reasoning_content": m.group(1)}
+
+
+def _conv_messages(column):
+    def conv(ex):
+        out = []
+        for m in ex[column]:
+            role = m.get("role") or {"human": "user", "gpt": "assistant", "system": "system"}.get(m.get("from"))
+            content = m.get("content", m.get("value"))
+            if role not in ("system", "user", "assistant") or not isinstance(content, str):
+                continue
+            msg = {"role": role, **(_split_think(content) if role == "assistant" else {"content": content})}
+            out.append(msg)
+        return out
+    return conv
+
+
+def _conv_tengentoppa(ex):
+    return [{"role": "user", "content": ex["instruction"]},
+            {"role": "assistant", "content": ex["final_output"], "reasoning_content": ex["reasoning"]}]
+
+
+# chat corpora: (repo, load kwargs, converter example -> messages); assistant messages may carry
+# reasoning_content, which the chat template renders as a <|content_thinking|> block
 CHAT_SOURCES = {
-    "chat_en": ("HuggingFaceH4/ultrachat_200k", dict(split="train_sft"), "messages"),
-    "chat_ja": ("llm-jp/magpie-sft-v1.0", dict(split="train"), "conversations"),
+    "chat_en": ("HuggingFaceH4/ultrachat_200k", dict(split="train_sft"), _conv_messages("messages")),
+    "chat_ja": ("llm-jp/magpie-sft-v1.0", dict(split="train"), _conv_messages("conversations")),
+    # with reasoning traces (Qwen3-32B <think> traces re-labelled as Inkling thinking blocks)
+    "think_en": ("HuggingFaceTB/smoltalk2", dict(name="SFT", split="smoltalk_everyday_convs_reasoning_Qwen3_32B_think"),
+                 _conv_messages("messages")),
+    "think_en_sys": ("HuggingFaceTB/smoltalk2", dict(name="SFT", split="smoltalk_systemchats_Qwen3_32B_think"),
+                     _conv_messages("messages")),
+    "think_multi": ("HuggingFaceTB/smoltalk2", dict(name="SFT", split="smoltalk_multilingual8_Qwen3_32B_think"),
+                    _conv_messages("messages")),
+    "think_ot3": ("open-thoughts/OpenThoughts3-1.2M", dict(split="train"), _conv_messages("conversations")),
+    "think_ja": ("DeL-TaiseiOzaki/Tengentoppa-sft-reasoning-ja", dict(split="train"), _conv_tengentoppa),
 }
 
 
@@ -133,19 +175,21 @@ def build_chat_corpus(name: str, tokenizer, target_tokens: int, seq_len: int, me
     src = source or name
     if src.endswith(".jsonl"):
         # local file: one {"messages": [...]} per line (e.g. written by scripts/distill_chat.py)
-        repo, kw, column = src, {}, "messages"
+        repo, kw, conv = src, {}, _conv_messages("messages")
         ds = iter(json.loads(line) for line in open(src) if line.strip())
     else:
-        repo, kw, column = CHAT_SOURCES[src]
+        repo, kw, conv = CHAT_SOURCES[src]
         ds = iter(load_dataset(repo, streaming=True, **kw))
     for _ in range(skip_docs):
-        next(ds)
+        try:
+            next(ds)
+        except StopIteration:
+            raise ValueError(f"{src}: skip_docs={skip_docs} exceeds the dataset size")
     pad = tokenizer.pad_token_id
     ids_buf, mask_buf = [], []
-    total_tokens = total_mask = n_docs = n_trunc = 0
+    total_tokens = total_mask = n_docs = n_trunc = n_think = 0
     for ex in ds:
-        msgs = [{k: m[k] for k in ("role", "content", "reasoning_content") if k in m} for m in ex[column]
-                if m.get("role") in ("system", "user", "assistant") and isinstance(m.get("content"), str)]
+        msgs = conv(ex)
         if not msgs or msgs[0]["role"] == "assistant":
             continue
         msgs = msgs[:max_turns]
@@ -173,13 +217,14 @@ def build_chat_corpus(name: str, tokenizer, target_tokens: int, seq_len: int, me
         ids_buf.append(np.asarray(ids + [pad] * n_pad, dtype=np.uint32))
         mask_buf.append(np.asarray(mask + [0] * n_pad, dtype=np.uint8))
         total_tokens += len(ids); total_mask += sum(mask); n_docs += 1
+        n_think += any("reasoning_content" in m for m in msgs)
         if total_tokens >= target_tokens:
             break
     np.stack(ids_buf).tofile(out_ids)
     np.stack(mask_buf).tofile(out_mask)
     (CACHE / f"{name}.json").write_text(json.dumps({
         "source": repo, "kw": kw, "docs": n_docs, "seq_len": seq_len, "tokens": int(total_tokens),
-        "assistant_tokens": int(total_mask), "hard_truncated": n_trunc, "skip_docs": skip_docs,
+        "assistant_tokens": int(total_mask), "hard_truncated": n_trunc, "skip_docs": skip_docs, "with_reasoning": n_think,
         "reasoning_effort": reasoning_effort, "kind": "chat"}))
     return out_ids
 

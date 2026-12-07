@@ -68,6 +68,12 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [x] Chat-format training data: `data.py` chat corpora with assistant masks (ultrachat en 12M
   tokens / magpie-sft ja 8M, val sets), `loss_mask` in the model, `--train-chat/--chat-fraction`
   in train.py, local-JSONL source for self-distilled turns (`scripts/distill_chat.py`, GPU, to run).
+- [x] Public reasoning-SFT data (user question 12-07): smoltalk2 `*_think` splits (Qwen3-32B
+  `<think>` traces -> `reasoning_content` -> Inkling `<|content_thinking|>` block) en 2.5M +
+  systemchats 4.0M + multilingual 3.0M tokens, Tengentoppa-sft-reasoning-ja 2.75M (ja), val sets.
+  OpenThoughts3 traces (~10k tokens each) do not fit 2048 and were left out. Plan for the chat run:
+  self-distilled 10k en + 5k ja (queued) + these ~12M reasoning tokens + ultrachat/magpie 20M +
+  plain text, `--train-chat` mix.
 - [x] `tool_choice` enforced by prefilling the model turn (named function / required / none).
 - [x] `--kv-block-size` plumbing for vLLM (untested until the GPU is free).
 - [x] (code) Feed the encoder a mid-layer LLM hidden state: `InklingHFBackbone(encoder_layers=N)`
@@ -85,10 +91,11 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   cache per (task, model, fingerprint), resume, `report` offline, child process per model.
   Data: `long_en` (PG-19, 48 books, all >= 16k tokens, 41 >= 32k), `long_ja` (ja Wikipedia, 48,
   13 >= 32k). Tests: generator, cache/resume/report, scorer == logits.
-- [ ] Run on GPU: vanilla, ink16x4@2600, ink8x4@2600 at 4k/8k/16k (en, ja); verify the vLLM
+- [~] Run on GPU (queued in `scripts/overnight.sh` after training): vanilla, ink16x4@2600,
+  ink8x4@2600 at **4k/8k first** (en, ja; user: decide on 16k after seeing these); verify the vLLM
   prompt_logprobs-with-prompt_embeds path (fallback `--photon-backend hf`).
 - [x] `mc` task: QuALITY (60 q, ~7.4k tok) and LongBench-v2 (23 q fit in 16k) by answer-letter
-  logprob; question sets pre-selected and cached. Queued after the first batch (`overnight2.sh`).
+  logprob; question sets pre-selected and cached. Not scheduled for now (user).
 
 ## 5. Docs
 

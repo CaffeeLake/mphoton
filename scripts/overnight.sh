@@ -1,5 +1,6 @@
 #!/bin/bash
-# Unattended GPU queue after the ink8x4 run: export -> eval -> longeval (en, ja) -> self-distillation.
+# Unattended GPU queue after the ink8x4 run: export -> eval -> longeval 4k/8k (en, ja) -> self-distillation.
+# 16k lengths are decided after looking at the 4k/8k results (user request).
 # Usage: nohup scripts/overnight.sh <train_pid> > runs/overnight.log 2>&1 &
 set -u
 cd "$(dirname "$0")/.."
@@ -17,11 +18,11 @@ if [ -f runs/ink8x4/last.pt ]; then
   log "eval ink8x4"; $PY eval.py --run runs/ink8x4 --ppl --needle --batches 4 > runs/ink8x4/eval.log 2>&1; wait_mem
 fi
 
-log "longeval ctxloss en"; $PY longeval.py --task ctxloss --models "$MODELS" --lengths 4096,8192,16384 --n 16 --lang en > runs/longeval_ctxloss_en.log 2>&1; wait_mem
-log "longeval ruler en";   $PY longeval.py --task ruler   --models "$MODELS" --lengths 4096,8192,16384 --n 20 --lang en > runs/longeval_ruler_en.log 2>&1; wait_mem
-log "longeval ctxloss ja"; $PY longeval.py --task ctxloss --models "$MODELS" --lengths 4096,8192,16384 --n 16 --lang ja > runs/longeval_ctxloss_ja.log 2>&1; wait_mem
+log "longeval ctxloss en"; $PY longeval.py --task ctxloss --models "$MODELS" --lengths 4096,8192 --n 16 --lang en > runs/longeval_ctxloss_en.log 2>&1; wait_mem
+log "longeval ruler en";   $PY longeval.py --task ruler   --models "$MODELS" --lengths 4096,8192 --n 20 --lang en > runs/longeval_ruler_en.log 2>&1; wait_mem
+log "longeval ctxloss ja"; $PY longeval.py --task ctxloss --models "$MODELS" --lengths 4096,8192 --n 16 --lang ja > runs/longeval_ctxloss_ja.log 2>&1; wait_mem
 log "longeval ruler ja";   $PY longeval.py --task ruler   --models "$MODELS" --lengths 4096,8192 --n 20 --lang ja --subtasks niah_single,niah_multikey,niah_multivalue,vt > runs/longeval_ruler_ja.log 2>&1; wait_mem
 
-log "distill en"; $PY scripts/distill_chat.py --out data/cache/distill_en.jsonl --source chat_en --n 20000 --skip 20000 > runs/distill_en.log 2>&1; wait_mem
-log "distill ja"; $PY scripts/distill_chat.py --out data/cache/distill_ja.jsonl --source chat_ja --n 10000 --skip 30000 > runs/distill_ja.log 2>&1
+log "distill en"; $PY scripts/distill_chat.py --out data/cache/distill_en.jsonl --source chat_en --n 10000 --skip 20000 > runs/distill_en.log 2>&1; wait_mem
+log "distill ja"; $PY scripts/distill_chat.py --out data/cache/distill_ja.jsonl --source chat_ja --n 5000 --skip 30000 > runs/distill_ja.log 2>&1
 log "queue done"

@@ -35,7 +35,7 @@ from datasets import load_dataset
 from vllm import LLM, SamplingParams
 from photon.inkling_format import Parser
 
-repo, kw, column = CHAT_SOURCES[args.source]
+repo, kw, conv = CHAT_SOURCES[args.source]
 ds = iter(load_dataset(repo, streaming=True, **kw))
 done = sum(1 for _ in open(args.out)) if os.path.exists(args.out) else 0
 for _ in range(args.skip + done):
@@ -50,8 +50,8 @@ tok = llm.get_tokenizer()
 sp = SamplingParams(max_tokens=args.max_tokens, temperature=args.temperature, skip_special_tokens=False, detokenize=False)
 
 def first_user(ex):
-    for m in ex[column]:
-        if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].strip():
+    for m in conv(ex):
+        if m["role"] == "user" and m["content"].strip():
             return m["content"]
     return None
 
