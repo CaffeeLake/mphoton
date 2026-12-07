@@ -67,13 +67,25 @@ class Parser:
         self.body: Incremental | None = None
         self.n_reasoning = 0
         self.tool_calls: list[dict] = []
-        # a prompt that already opened a block (manual prefill) puts us inside it
+        # A prompt that already opened a block (prefill) puts us inside it: find the last framing
+        # token and replay the header / body text that follows it.
         if prompt_ids:
-            tail = prompt_ids[-1]
-            if tail in BODY_MARKERS:
-                self._open(BODY_MARKERS[tail])
-            elif tail == MESSAGE_MODEL:
-                self.state = "header"
+            for i in range(len(prompt_ids) - 1, -1, -1):
+                t = prompt_ids[i]
+                if t in TERMINATORS:
+                    break
+                if t == MESSAGE_MODEL:
+                    self.state, self.header = "header", list(prompt_ids[i + 1:])
+                    break
+                if t in BODY_MARKERS:
+                    # header = tokens between the preceding <|message_model|> and this marker
+                    j = i - 1
+                    while j >= 0 and prompt_ids[j] not in TERMINATORS and prompt_ids[j] != MESSAGE_MODEL:
+                        j -= 1
+                    self.header = list(prompt_ids[j + 1:i]) if j >= 0 and prompt_ids[j] == MESSAGE_MODEL else []
+                    self._open(BODY_MARKERS[t])
+                    self.body.feed(list(prompt_ids[i + 1:]))      # prefilled body text, not re-emitted
+                    break
 
     def _open(self, kind: str) -> None:
         self.state, self.kind = "body", kind

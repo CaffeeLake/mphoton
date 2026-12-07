@@ -242,3 +242,30 @@ def test_admission_control_real_engine_logic():
 def test_completions_token_id_prompt(client):
     r = client.post("/v1/completions", json={"prompt": [100, 200, 300], "max_tokens": 16})
     assert r.status_code == 200 and r.json()["usage"]["prompt_tokens"] == 3
+
+
+def test_parser_prefilled_tool_body(tok):
+    """A prompt prefilled up to `{"name":"f","args":` yields a complete call from the arguments alone."""
+    pre = [F.MESSAGE_MODEL] + enc(tok, "f") + [F.CONTENT_INVOKE_TOOL_JSON] + enc(tok, '{"name":"f","args":')
+    p = Parser(tok, pre)
+    ev = p.feed(enc(tok, '{"city":"SF"}}') + [F.END_MESSAGE])
+    calls = [d for k, d in ev if k == "tool_call"]
+    assert calls and calls[0]["name"] == "f" and json.loads(calls[0]["arguments"]) == {"city": "SF"}
+    assert not [d for k, d in ev if k == "text"]
+
+
+def test_tool_choice_prefill(client, tok):
+    body = {"messages": [{"role": "user", "content": "x"}], "tools": TOOLS, "max_tokens": 8}
+    client.post("/v1/chat/completions", json={**body, "tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
+    tail = tok.decode(server.ENGINE.last_prompt[-30:])
+    assert tail.endswith('<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":')
+    client.post("/v1/chat/completions", json={**body, "tool_choice": "required"})      # one tool -> same as named
+    assert tok.decode(server.ENGINE.last_prompt[-12:]).endswith('"args":')
+    client.post("/v1/chat/completions", json={**body, "tool_choice": "none"})
+    assert server.ENGINE.last_prompt[-2:] == [F.MESSAGE_MODEL, F.CONTENT_TEXT]
+    client.post("/v1/chat/completions", json={**body, "tool_choice": "auto"})
+    assert server.ENGINE.last_prompt[-1] == F.END_MESSAGE
+    # Responses spelling: {"type": "function", "name": ...}
+    client.post("/v1/responses", json={"input": "x", "max_output_tokens": 8, "tool_choice": {"type": "function", "name": "get_weather"},
+                                       "tools": [{"type": "function", "name": "get_weather", "parameters": {}}]})
+    assert tok.decode(server.ENGINE.last_prompt[-12:]).endswith('"args":')

@@ -38,7 +38,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .engine import GenParams, PhotonEngine
-from .inkling_format import Incremental, Parser
+from .inkling_format import CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, MESSAGE_MODEL, Incremental, Parser
 
 app = FastAPI(title="mPHOTON (PHOTON-modoki)")
 ENGINE: PhotonEngine | None = None
@@ -150,13 +150,41 @@ def canonical_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
+def tool_choice_prefill(body: dict, tools: list[dict] | None) -> list[int]:
+    """Enforce ``tool_choice`` by prefilling the model turn (no grammar-constrained decoding here).
+
+    "none"            -> open a text block, so no tool call can start.
+    "required"        -> open the model header; the model must name a tool and continue with a tool
+                         block (it can still, in principle, produce <|content_text|>; the parser then
+                         reports what it got). With exactly one tool, falls through to the named case.
+    {"function": ..}  -> prefill `NAME<|content_invoke_tool_json|>{"name":"NAME","args":`; the model only
+                         produces the argument object. The parser replays the prefilled body text.
+    """
+    tok = ENGINE.tokenizer
+    choice = body.get("tool_choice")
+    if choice in (None, "auto") or not tools:
+        return []
+    if choice == "none":
+        return [MESSAGE_MODEL, CONTENT_TEXT]
+    name = None
+    if isinstance(choice, dict):
+        name = (choice.get("function") or {}).get("name") or choice.get("name")
+    elif choice == "required" and len(tools) == 1:
+        name = tools[0].get("function", tools[0]).get("name")
+    if name is None:
+        return [MESSAGE_MODEL]
+    body_ids = tok.encode(json.dumps({"name": name}, separators=(",", ":"))[:-1] + ',"args":', add_special_tokens=False)
+    return [MESSAGE_MODEL] + tok.encode(name, add_special_tokens=False) + [CONTENT_INVOKE_TOOL_JSON] + body_ids
+
+
 def render(messages: list[dict], body: dict, tools: list[dict] | None) -> list[int]:
     tok = ENGINE.tokenizer
     kw = template_kwargs(body)
     if tools:
         kw["tools"] = tools
-    return list(tok.apply_chat_template(canonical_messages(messages), add_generation_prompt=True, tokenize=True,
-                                        return_dict=True, **kw)["input_ids"])
+    ids = list(tok.apply_chat_template(canonical_messages(messages), add_generation_prompt=True, tokenize=True,
+                                       return_dict=True, **kw)["input_ids"])
+    return ids + tool_choice_prefill(body, tools)
 
 
 def chat_tools(body: dict) -> list[dict] | None:
