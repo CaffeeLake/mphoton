@@ -181,6 +181,20 @@ Needle still 0/3 in both modes (answers ignore the prompt). The LR decay is wort
 - Trap hit twice: `pkill -f <pattern>` where the pattern is in the calling shell's own
   command line kills the shell. Kill by pid (`ps aux | grep "[p]hoton.server"`).
 
+### 3d. `runs/ink8x4` (C=(8,4), R=(8,4), batch 8, wf 1/16) - interim, constant-LR phase
+
+| step | ink8x4 val_en / val_ja / wikitext | ink16x4 same step (constant lr) |
+|---|---|---|
+| 1200 | 51.5 / 34.0 / 132.6 | 40.0 / 24.2 / 80.4 (end of its 1st decay) |
+| 1400 | 49.8 / 35.5 / 122.6 | 41.0 / 24.9 / 80.8 |
+
+Halving the compression made PPL **worse**, not better. Likely reason: with a frozen LLM the
+quality inside a window comes from the literal tokens; the first token of every chunk is
+predicted from the converter prefix alone, and C_1=8 makes that 1/8 of all tokens instead of
+1/16. The hierarchy also has to produce twice as many latents from the same training budget.
+Final numbers after the decay (~00:35) decide; if it stays behind, the next lever is the
+*quality of the prefix* (mid-layer X^(0), chat/distilled data), not the chunk size.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
