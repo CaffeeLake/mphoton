@@ -50,9 +50,18 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   samples; the "codeword at the start of a long prompt" retrieval check from
   the note.com article.
 
+## 4a. Deployment (user priority 2026-12-07)
+
+- [x] `photon/export.py`: adapter directory (hierarchy weights bf16 + config + base symlink). No re-quantisation.
+- [x] `photon/engine.py`: continuous scheduler over vLLM `LLMEngine`; EOS/stop; sampling params; RecGen/HierGen per request.
+- [x] `photon/server.py`: OpenAI-compatible server with streaming.
+- [ ] Smoke test engine + server once the GPU is free (training ends ~11:30); re-run DE benchmark through the engine.
+- [-] Native vLLM model plugin (`vllm serve <dir>`): not feasible, see README "Why not a native vLLM model plugin".
+- [ ] (optional) GGUF export of the adapter for a llama.cpp-side driver.
+
 ## 4b. Next experiments
 
-- [~] Continue `runs/ink16x4` to 4000 steps (running, ETA in `train2.log`).
+- [~] `runs/ink16x4` continuation shortened to 2600 steps (decay from 1820; `train3.log`, done ~11:30).
 - [ ] Lower compression: C=(8,4), R=(8,4) or L=1 with C=16 — the 64:1 bottleneck
   into 4 prefix vectors is the suspected cause of the content loss (needle 0/3).
 - [ ] Feed the encoder a mid-layer LLM hidden state instead of the embedding

@@ -42,7 +42,11 @@ photon/
   inkling_hf.py    frozen Inkling-2-Mini via transformers (training; gradients flow through it)
   inkling_jit.py   keeps the NVFP4/MXFP8 experts packed in transformers, Triton dequant per forward
   inkling_vllm.py  frozen Inkling-2-Mini via vLLM (inference; NVFP4 packed, prompt_embeds)
-  model.py         PhotonModel: training forward, prefill, HierGen / RecGen generation
+  model.py         PhotonModel: training forward, prefill, HierGen / RecGen generation,
+                   per-sequence API (init_state / token_prefix / push_tokens)
+  export.py        adapter directory: hierarchy weights + config, base model referenced, never re-quantised
+  engine.py        PhotonEngine: continuous scheduler, one vLLM request per token chunk, hierarchy per sequence
+  server.py        OpenAI-compatible HTTP server (/v1/completions, /v1/chat/completions, streaming)
   data.py          tokenised packed text (fineweb-edu en + fineweb-2 ja, wikitext)
   progress.py      progress bar + ETA lines for every long-running script
 train.py           training loop (WSD schedule, resume)
@@ -64,6 +68,31 @@ tests/             pytest unit tests on a tiny scratch model (CPU)
 ```
 
 All of these print `[... 12/400 3.0% | 14.2 s/it | eta 1h32m | done ~04:05]` lines.
+
+## Deploying a trained adapter (base model stays NVFP4)
+
+```
+.venv/bin/python -m photon.export --run runs/ink16x4 --out models/photon-ink16x4 --link-base
+.venv/bin/python -m photon.server --adapter models/photon-ink16x4 --port 8001
+curl localhost:8001/v1/chat/completions -d '{"model":"photon","messages":[{"role":"user","content":"Hi"}],
+      "max_tokens":64,"mode":"rec","chat_template_kwargs":{"reasoning_effort":0.0}}'
+```
+
+The adapter directory holds only the hierarchy (~0.4 GB bf16) and a reference
+(symlink) to the untouched base checkpoint. vLLM loads the base in its shipped
+NVFP4/MXFP8 form; the hierarchy runs as plain torch modules in the same process
+and feeds each token chunk to vLLM as a mixed prompt (`R_1` converter rows as
+`prompt_embeds` + the chunk's known tokens). The LLM's KV cache therefore never
+exceeds `R_1 + C_1` tokens per sequence; the context lives in the hierarchy's
+small caches. Nothing is re-quantised, so the precision problems of re-packing
+block-scaled weights (`../transformers/block_quant.py` documents them) do not
+arise.
+
+Why not a native vLLM model plugin: vLLM's scheduler grows one KV cache per
+request and its attention kernels cannot express "attend only to this chunk's
+window plus `R_1` injected rows that change every chunk". PHOTON's token level
+needs a fresh short request per chunk, which is exactly what `engine.py` does
+on top of vLLM's own `LLMEngine`.
 
 ## Interpretation (decisions that the paper leaves open)
 
