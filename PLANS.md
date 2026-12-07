@@ -77,6 +77,16 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [ ] Train the recursive loss at level 1 in the LLM's own space (requires the
   LLM final hidden state as target; skipped so far).
 
+## 4c. Long-context evaluation (user request 12-07)
+
+- [x] `longeval.py` + `photon/ruler.py`: ctxloss (position bins + ablation delta), RULER subset,
+  cache per (task, model, fingerprint), resume, `report` offline, child process per model.
+  Data: `long_en` (PG-19, 48 books, all >= 16k tokens, 41 >= 32k), `long_ja` (ja Wikipedia, 48,
+  13 >= 32k). Tests: generator, cache/resume/report, scorer == logits.
+- [ ] Run on GPU: vanilla, ink16x4@2600, ink8x4@2600 at 4k/8k/16k (en, ja); verify the vLLM
+  prompt_logprobs-with-prompt_embeds path (fallback `--photon-backend hf`).
+- [ ] (later) LongBench-v2 / QuALITY multiple choice by answer-letter logprob.
+
 ## 5. Docs
 
 - [x] Skeletons of README / AGENTS / PLANS / HANDOVER.

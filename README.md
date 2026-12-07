@@ -57,6 +57,9 @@ photon/
 train.py           training loop (WSD schedule, resume)
 eval.py            PPL vs vanilla, greedy samples, needle-in-haystack
 bench.py           KV memory + throughput (PF / DE) vanilla vs HierGen vs RecGen
+longeval.py        long-context quality: position-binned loss + context-ablation delta, RULER-style
+                   tasks (photon/ruler.py); cached per (task, model, config) in bench_cache/, resumable,
+                   `report` compares cached runs without a GPU
 scripts/           smoke / profiling scripts
 tests/             pytest unit tests on a tiny scratch model (CPU)
 ```
@@ -76,7 +79,25 @@ uv sync --extra serve --torch-backend=cu130               # pyproject.toml + uv.
 
 All of these print `[... 12/400 3.0% | 14.2 s/it | eta 1h32m | done ~04:05]` lines.
 
-## Deploying a trained mPHOTON adapter (base model stays NVFP4)
+## Long-context evaluation
+
+```
+.venv/bin/python scripts/build_long_docs.py        # 48 PG-19 books (en) + 48 long ja Wikipedia articles
+.venv/bin/python longeval.py --task ctxloss --models vanilla,models/mphoton-ink16x4-s2600 --lengths 4096,8192,16384 --n 16
+.venv/bin/python longeval.py --task ruler   --models vanilla,models/mphoton-ink16x4-s2600 --lengths 4096,8192,16384 --n 20
+.venv/bin/python longeval.py report --task ruler --models ...          # tables from cache, no GPU
+```
+
+`ctxloss` needs no decoding: teacher-forced loss per 1024-token position bin, and the
+**context-ablation delta** = loss of the last 512 tokens given only the previous 512 minus
+given the whole document — the information a model actually extracts from the far context.
+`ruler` decodes <= 64 tokens per sample (NIAH single / multi-key / multi-value / multi-query,
+variable tracking, common- and frequent-words extraction; `--lang ja` uses Japanese filler and
+wording). Both are chosen because mPHOTON's cost is in decoding, not prefill, and because the
+question is whether compressed context is retained; MMLU-style short prompts do not test that.
+Each model runs in a child process (one engine resident at a time); vanilla is scored through
+vLLM `prompt_logprobs`, mPHOTON through chunk-parallel vLLM windows (`--photon-backend hf` for
+the transformers path). (base model stays NVFP4)
 
 ```
 .venv/bin/python -m photon.export --run runs/ink16x4 --out models/photon-ink16x4 --link-base

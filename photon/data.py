@@ -236,3 +236,51 @@ class MixedDataset(Dataset):
 def collate_masked(batch):
     ids, masks = zip(*batch)
     return torch.stack(ids, 0), torch.stack(masks, 0)
+
+
+# ----------------------------------------------------------------------------- long documents
+LONG_SOURCES = {
+    "long_en": ("emozilla/pg19-test", dict(split="test"), "text"),            # Project Gutenberg books
+    "long_ja": ("wikimedia/wikipedia", dict(name="20231101.ja", split="train"), "text"),
+}
+
+
+def build_long_docs(name: str, tokenizer, n_docs: int, min_tokens: int, source: str | None = None,
+                    skip_docs: int = 0, max_tokens: int = 65536) -> Path:
+    """Whole documents of at least ``min_tokens`` tokens, kept separate (for long-context scoring and
+    as RULER haystack filler). Writes ``<name>.long.bin`` (uint32, concatenated) + ``<name>.json``
+    with offsets."""
+    from datasets import load_dataset
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    out = CACHE / f"{name}.long.bin"
+    if out.exists():
+        return out
+    repo, kw, column = LONG_SOURCES[source or name]
+    ds = iter(load_dataset(repo, streaming=True, **kw))
+    for _ in range(skip_docs):
+        next(ds)
+    docs, offsets, total, scanned = [], [0], 0, 0
+    for ex in ds:
+        scanned += 1
+        text = ex[column]
+        if len(text) < min_tokens:                       # cheap pre-filter: >= 1 char per token
+            continue
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"][:max_tokens]
+        if len(ids) < min_tokens:
+            continue
+        arr = np.asarray(ids, dtype=np.uint32)
+        docs.append(arr); total += len(arr); offsets.append(total)
+        if len(docs) >= n_docs:
+            break
+    np.concatenate(docs).tofile(out)
+    (CACHE / f"{name}.json").write_text(json.dumps({"source": repo, "kw": kw, "docs": len(docs), "offsets": offsets,
+                                                   "min_tokens": min_tokens, "scanned": scanned, "kind": "long"}))
+    return out
+
+
+def load_long_docs(name: str) -> list[np.ndarray]:
+    meta = json.loads((CACHE / f"{name}.json").read_text())
+    flat = np.memmap(CACHE / f"{name}.long.bin", dtype=np.uint32, mode="r")
+    off = meta["offsets"]
+    return [flat[off[i]:off[i + 1]] for i in range(len(off) - 1)]

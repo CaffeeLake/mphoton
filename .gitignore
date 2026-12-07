@@ -7,3 +7,4 @@ data/cache/
 *.safetensors
 .pytest_cache/
 models/
+bench_cache/
