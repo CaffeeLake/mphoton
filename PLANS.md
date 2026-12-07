@@ -62,8 +62,9 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 ## 4b. Next experiments
 
 - [x] `runs/ink16x4` to 2600 steps: PPL 35.5 / 22.2 / 72.0 (HANDOVER 3b); adapter `models/mphoton-ink16x4-s2600`.
-- [ ] Lower compression: C=(8,4), R=(8,4) or L=1 with C=16 — the 64:1 bottleneck
-  into 4 prefix vectors is the suspected cause of the content loss (needle 0/3).
+- [~] Lower compression: `runs/ink8x4` C=(8,4), R=(8,4), batch 8, window_fraction 1/16
+  (same LLM tokens/step as ink16x4, 2x hierarchy tokens), 2600 steps, same WSD; started
+  12-07 15:13, 12.2 s/step, ETA ~23:50 JST. Compare PPL / needle against ink16x4 at 2600.
 - [ ] Feed the encoder a mid-layer LLM hidden state instead of the embedding
   (richer X^(0); costs one partial LLM pass at prefill).
 - [ ] vLLM path: keep one engine request alive per sequence and append chunks
