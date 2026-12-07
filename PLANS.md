@@ -54,7 +54,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 
 - [x] `photon/export.py`: adapter directory (hierarchy weights bf16 + config + base symlink). No re-quantisation.
 - [x] `photon/engine.py`: continuous scheduler over vLLM `LLMEngine`; EOS/stop; sampling params; RecGen/HierGen per request.
-- [x] `photon/server.py`: OpenAI-compatible server with streaming.
+- [x] `photon/server.py`: OpenAI-compatible server with streaming; `/v1/responses` with reasoning items and `previous_response_id` (user request); protocol tests `tests/test_server.py`.
 - [ ] Smoke test engine + server once the GPU is free (training ends ~11:30); re-run DE benchmark through the engine.
 - [-] Native vLLM model plugin (`vllm serve <dir>`): not feasible, see README "Why not a native vLLM model plugin".
 - [ ] (optional) GGUF export of the adapter for a llama.cpp-side driver.

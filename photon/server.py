@@ -2,10 +2,14 @@
 
   .venv/bin/python -m photon.server --adapter models/photon-ink16x4-s1700 --port 8001
 
-Endpoints: GET /v1/models, POST /v1/completions, POST /v1/chat/completions
-(streaming via ``"stream": true``), GET /health, GET /stats. Extra request
-fields: ``"mode": "rec" | "hier"`` (default rec); chat requests accept
-``"chat_template_kwargs": {"reasoning_effort": ...}``.
+Endpoints: GET /v1/models, POST /v1/completions, POST /v1/chat/completions,
+POST /v1/responses (all with ``"stream": true`` support), GET /health, GET /stats.
+Extra request fields: ``"mode": "rec" | "hier"`` (default rec);
+``"chat_template_kwargs": {"reasoning_effort": 0.0 | "low" | ...}`` (the knob
+Inkling's template reads; ``reasoning: {"effort": ...}`` on /v1/responses maps to
+it). Inkling always thinks first and starts its answer at ``<|content_text|>``;
+the server splits the stream there: chat completions get ``reasoning_content``
+(vLLM style), responses get a ``reasoning`` output item before the message.
 
 One background thread owns the engine and steps it continuously; HTTP handlers
 hand prompts in through a queue and read token deltas back through per-request
@@ -81,7 +85,7 @@ def params_from(body: dict) -> GenParams:
         ids = tok.encode(s, add_special_tokens=False)
         if len(ids) == 1:
             stops.append(ids[0])
-    return GenParams(max_tokens=int(body.get("max_tokens", 256)), temperature=float(body.get("temperature", 0.0)),
+    return GenParams(max_tokens=int(body.get("max_tokens") or body.get("max_output_tokens") or 256), temperature=float(body.get("temperature", 0.0)),
                      top_p=float(body.get("top_p", 1.0)), top_k=int(body.get("top_k", -1)),
                      seed=body.get("seed"), stop_token_ids=stops, ignore_eos=bool(body.get("ignore_eos", False)),
                      mode=body.get("mode", "rec"))
@@ -152,33 +156,222 @@ async def completions(request: Request):
 async def chat(request: Request):
     body = await request.json()
     tok = ENGINE.tokenizer
-    kw = body.get("chat_template_kwargs") or {}
-    ids = tok.apply_chat_template(body["messages"], add_generation_prompt=True, tokenize=True, return_dict=True,
-                                  **kw)["input_ids"]
+    ids = list(tok.apply_chat_template(body["messages"], add_generation_prompt=True, tokenize=True, return_dict=True,
+                                       **template_kwargs(body))["input_ids"])
     params = params_from(body)
-    req_id, q = submit(list(ids), params)
+    req_id, q = submit(ids, params)
     created = int(time.time())
     if body.get("stream"):
         async def gen():
-            dec = Incremental(tok)
+            split = Split(tok, ids)
             yield sse({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
             async for new, finished, reason in collect(q):
-                text = dec.feed(new)
-                if text or finished:
+                r_text, text = split.feed(new)
+                if r_text or text or finished:
+                    delta = {}
+                    if r_text:
+                        delta["reasoning_content"] = r_text
+                    if text:
+                        delta["content"] = text
                     yield sse({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
-                               "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": reason if finished else None}]})
+                               "choices": [{"index": 0, "delta": delta, "finish_reason": reason if finished else None}]})
             yield "data: [DONE]\n\n"
         return StreamingResponse(gen(), media_type="text/event-stream")
-    out, reason = [], None
+    split = Split(tok, ids)
+    r_all, t_all, n_out, reason = "", "", 0, None
     async for new, finished, r in collect(q):
-        out += new; reason = r
+        a, b = split.feed(new); r_all += a; t_all += b; n_out += len(new); reason = r
     return JSONResponse({"id": req_id, "object": "chat.completion", "created": created, "model": MODEL_NAME,
-                         "choices": [{"index": 0, "message": {"role": "assistant",
-                                                              "content": tok.decode(out, skip_special_tokens=True)},
+                         "choices": [{"index": 0, "message": {"role": "assistant", "content": t_all,
+                                                              "reasoning_content": r_all or None},
                                       "finish_reason": reason}],
-                         "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out),
-                                   "total_tokens": len(ids) + len(out)}})
+                         "usage": {"prompt_tokens": len(ids), "completion_tokens": n_out,
+                                   "total_tokens": len(ids) + n_out,
+                                   "completion_tokens_details": {"reasoning_tokens": split.n_reasoning}}})
+
+
+@app.post("/v1/responses")
+async def responses(request: Request):
+    body = await request.json()
+    tok = ENGINE.tokenizer
+    messages = responses_messages(body)
+    ids = list(tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, return_dict=True,
+                                       **template_kwargs(body))["input_ids"])
+    params = params_from(body)
+    req_id, q = submit(ids, params)
+    resp_id = "resp_" + req_id[5:]
+    created = int(time.time())
+
+    def envelope(status, output, n_out, n_reason):
+        return {"id": resp_id, "object": "response", "created_at": created, "status": status, "model": MODEL_NAME,
+                "output": output, "parallel_tool_calls": False, "tool_choice": "none", "tools": [],
+                "temperature": params.temperature, "top_p": params.top_p, "max_output_tokens": params.max_tokens,
+                "previous_response_id": body.get("previous_response_id"), "instructions": body.get("instructions"),
+                "reasoning": body.get("reasoning"), "metadata": body.get("metadata") or {},
+                "usage": {"input_tokens": len(ids), "output_tokens": n_out, "total_tokens": len(ids) + n_out,
+                          "input_tokens_details": {"cached_tokens": 0},
+                          "output_tokens_details": {"reasoning_tokens": n_reason}}}
+
+    def items(r_text, text):
+        out = []
+        if r_text:
+            out.append({"id": "rs_" + req_id[5:], "type": "reasoning", "status": "completed", "summary": [],
+                        "content": [{"type": "reasoning_text", "text": r_text}]})
+        out.append({"id": "msg_" + req_id[5:], "type": "message", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": [], "logprobs": []}]})
+        return out
+
+    if not body.get("stream"):
+        split = Split(tok, ids)
+        r_all, t_all, n_out = "", "", 0
+        async for new, finished, r in collect(q):
+            a, b = split.feed(new); r_all += a; t_all += b; n_out += len(new)
+        remember(resp_id, messages, t_all)
+        return JSONResponse(envelope("completed", items(r_all, t_all), n_out, split.n_reasoning))
+
+    async def gen():
+        seq = [0]
+
+        def ev(kind, **fields):
+            seq[0] += 1
+            return f"event: {kind}\ndata: {json.dumps({'type': kind, 'sequence_number': seq[0], **fields}, ensure_ascii=False)}\n\n"
+
+        yield ev("response.created", response=envelope("in_progress", [], 0, 0))
+        yield ev("response.in_progress", response=envelope("in_progress", [], 0, 0))
+        split = Split(tok, ids)
+        r_all, t_all, n_out = "", "", 0
+        rs_id, msg_id = "rs_" + req_id[5:], "msg_" + req_id[5:]
+        rs_open = msg_open = False
+        out_index = 0
+
+        def open_reasoning():
+            nonlocal rs_open, out_index
+            rs_open = True
+            return (ev("response.output_item.added", output_index=out_index,
+                       item={"id": rs_id, "type": "reasoning", "status": "in_progress", "summary": [], "content": []})
+                    + ev("response.reasoning_text.delta", item_id=rs_id, output_index=out_index, content_index=0, delta=""))
+
+        def close_reasoning():
+            nonlocal rs_open, out_index
+            rs_open = False
+            s = (ev("response.reasoning_text.done", item_id=rs_id, output_index=out_index, content_index=0, text=r_all)
+                 + ev("response.output_item.done", output_index=out_index,
+                      item={"id": rs_id, "type": "reasoning", "status": "completed", "summary": [],
+                            "content": [{"type": "reasoning_text", "text": r_all}]}))
+            out_index += 1
+            return s
+
+        def open_message():
+            nonlocal msg_open
+            msg_open = True
+            return (ev("response.output_item.added", output_index=out_index,
+                       item={"id": msg_id, "type": "message", "role": "assistant", "status": "in_progress", "content": []})
+                    + ev("response.content_part.added", item_id=msg_id, output_index=out_index, content_index=0,
+                         part={"type": "output_text", "text": "", "annotations": []}))
+
+        async for new, finished, reason in collect(q):
+            a, b = split.feed(new); n_out += len(new)
+            if a:
+                if not rs_open:
+                    yield open_reasoning()
+                r_all += a
+                yield ev("response.reasoning_text.delta", item_id=rs_id, output_index=out_index, content_index=0, delta=a)
+            if b:
+                if rs_open:
+                    yield close_reasoning()
+                if not msg_open:
+                    yield open_message()
+                t_all += b
+                yield ev("response.output_text.delta", item_id=msg_id, output_index=out_index, content_index=0,
+                         delta=b, logprobs=[])
+        if rs_open:
+            yield close_reasoning()
+        if not msg_open:
+            yield open_message()
+        yield ev("response.output_text.done", item_id=msg_id, output_index=out_index, content_index=0, text=t_all, logprobs=[])
+        yield ev("response.content_part.done", item_id=msg_id, output_index=out_index, content_index=0,
+                 part={"type": "output_text", "text": t_all, "annotations": []})
+        yield ev("response.output_item.done", output_index=out_index,
+                 item={"id": msg_id, "type": "message", "role": "assistant", "status": "completed",
+                       "content": [{"type": "output_text", "text": t_all, "annotations": []}]})
+        remember(resp_id, messages, t_all)
+        yield ev("response.completed", response=envelope("completed", items(r_all, t_all), n_out, split.n_reasoning))
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+THINKING_ID, TEXT_ID = 200008, 200004          # <|content_thinking|>, <|content_text|>
+RESPONSES: dict[str, list[dict]] = {}          # response id -> conversation (for previous_response_id)
+RESPONSES_MAX = 256
+
+
+class Split:
+    """Route token deltas into a reasoning channel and a text channel.
+
+    Starts in reasoning if the prompt ends with <|content_thinking|> (what the chat template
+    emits), switches to text at the first <|content_text|>. Returns (reasoning_delta, text_delta).
+    """
+
+    def __init__(self, tok, prompt_ids):
+        self.reason, self.text = Incremental(tok), Incremental(tok)
+        self.in_reasoning = bool(prompt_ids) and prompt_ids[-1] == THINKING_ID
+        self.n_reasoning = 0
+
+    def feed(self, new: list[int]) -> tuple[str, str]:
+        r_out, t_out = "", ""
+        for t in new:
+            if self.in_reasoning:
+                if t == TEXT_ID:
+                    self.in_reasoning = False
+                    continue
+                self.n_reasoning += 1
+                r_out += self.reason.feed([t])
+            else:
+                if t == THINKING_ID:
+                    self.in_reasoning = True
+                    continue
+                t_out += self.text.feed([t])
+        return r_out, t_out
+
+
+def remember(resp_id: str, messages: list[dict], answer: str) -> None:
+    if len(RESPONSES) >= RESPONSES_MAX:
+        RESPONSES.pop(next(iter(RESPONSES)))
+    RESPONSES[resp_id] = messages + [{"role": "assistant", "content": answer}]
+
+
+def responses_messages(body: dict) -> list[dict]:
+    """Responses-API ``input`` (+ ``instructions``, ``previous_response_id``) -> chat messages."""
+    msgs: list[dict] = []
+    prev = body.get("previous_response_id")
+    if prev:
+        if prev not in RESPONSES:
+            raise HTTPException(404, f"previous_response_id {prev} not found")
+        msgs += RESPONSES[prev]
+    if body.get("instructions"):
+        msgs.insert(0, {"role": "system", "content": body["instructions"]})
+    inp = body.get("input", "")
+    if isinstance(inp, str):
+        msgs.append({"role": "user", "content": inp})
+    else:
+        for item in inp:
+            if item.get("type", "message") != "message":
+                continue                                   # tool calls etc. are not supported
+            content = item.get("content", "")
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content
+                                  if part.get("type") in ("input_text", "output_text", "text"))
+            msgs.append({"role": item.get("role", "user"), "content": content})
+    return msgs
+
+
+def template_kwargs(body: dict) -> dict:
+    kw = dict(body.get("chat_template_kwargs") or {})
+    effort = (body.get("reasoning") or {}).get("effort")
+    if effort is not None and "reasoning_effort" not in kw:
+        kw["reasoning_effort"] = effort
+    return kw
 
 
 class Incremental:

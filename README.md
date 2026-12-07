@@ -46,7 +46,7 @@ photon/
                    per-sequence API (init_state / token_prefix / push_tokens)
   export.py        adapter directory: hierarchy weights + config, base model referenced, never re-quantised
   engine.py        PhotonEngine: continuous scheduler, one vLLM request per token chunk, hierarchy per sequence
-  server.py        OpenAI-compatible HTTP server (/v1/completions, /v1/chat/completions, streaming)
+  server.py        OpenAI-compatible HTTP server (/v1/completions, /v1/chat/completions, /v1/responses, streaming)
   data.py          tokenised packed text (fineweb-edu en + fineweb-2 ja, wikitext)
   progress.py      progress bar + ETA lines for every long-running script
 train.py           training loop (WSD schedule, resume)
@@ -76,7 +76,18 @@ All of these print `[... 12/400 3.0% | 14.2 s/it | eta 1h32m | done ~04:05]` lin
 .venv/bin/python -m photon.server --adapter models/photon-ink16x4 --port 8001
 curl localhost:8001/v1/chat/completions -d '{"model":"photon","messages":[{"role":"user","content":"Hi"}],
       "max_tokens":64,"mode":"rec","chat_template_kwargs":{"reasoning_effort":0.0}}'
+curl localhost:8001/v1/responses -d '{"model":"photon","input":"Hi","max_output_tokens":64,
+      "reasoning":{"effort":"low"},"stream":true}'
 ```
+
+`/v1/responses` follows the OpenAI Responses API (string or message-list
+`input`, `instructions`, `previous_response_id` chaining, `reasoning.effort`
+-> the template's `reasoning_effort`, SSE events `response.created` ...
+`response.reasoning_text.delta` / `response.output_text.delta` ...
+`response.completed`); `../transformers/responses.py` works against it
+unchanged. Inkling's thinking (everything before `<|content_text|>`) is returned
+as a `reasoning` output item / `reasoning_content`, the answer as the message.
+Protocol tests with a fake engine: `tests/test_server.py`.
 
 The adapter directory holds only the hierarchy (~0.4 GB bf16) and a reference
 (symlink) to the untouched base checkpoint. vLLM loads the base in its shipped
