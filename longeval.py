@@ -7,6 +7,8 @@ Tasks
            the model extracts from everything before the last 1 KiB. No decoding.
   ruler    RULER-style synthetic tasks (photon/ruler.py): <= 64 decoded tokens per sample,
            recall of the expected strings.
+  mc       long-context multiple choice (QuALITY, LongBench-v2; photon/mc.py) scored by the
+           log-prob of the answer letter; --lengths gives the context budget, --n questions each.
 
 Caching (as ../transformers/benchmark_refusal.py): one JSON per (task, model, fingerprint) under
 ``bench_cache/``; the fingerprint hashes everything that defines the sample set, results are
@@ -45,6 +47,8 @@ def task_config(args) -> dict:
            "lang": args.lang}
     if args.task == "ctxloss":
         cfg.update({"bin": BIN, "tail": TAIL, "window": WINDOW, "docs": f"long_{args.lang}"})
+    elif args.task == "mc":
+        cfg.update({"subtasks": args.subtasks.split(","), "lengths": [max(int(x) for x in args.lengths.split(","))]})
     else:
         cfg.update({"subtasks": args.subtasks.split(",")})
     return cfg
@@ -82,6 +86,8 @@ def write_cache(path: Path, model: str, cfg: dict, results: dict, complete: bool
 def expected_ids(cfg: dict) -> list[str]:
     if cfg["task"] == "ctxloss":
         return [f"{cfg['docs']}/{L}/{i}" for L in cfg["lengths"] for i in range(cfg["n"])]
+    if cfg["task"] == "mc":
+        return [f"{s}/{cfg['seed']}/{i}" for s in cfg["subtasks"] for i in range(cfg["n"])]
     return [f"{t}/{cfg['lang']}/{L}/{cfg['seed']}/{i}" for t in cfg["subtasks"] for L in cfg["lengths"]
             for i in range(cfg["n"])]
 
@@ -97,7 +103,7 @@ class VanillaScorer:
         util = max(0.15, min(30.0, mem_available_gib() - 4) / 121.6)
         self.llm = LLM(model=BASE_MODEL, trust_remote_code=True, max_model_len=max_len + 128,
                        gpu_memory_utilization=util, max_num_seqs=max_num_seqs, attention_backend="TRITON_ATTN",
-                       limit_mm_per_prompt={"image": 0, "video": 0}, skip_mm_profiling=True, enable_prefix_caching=False)
+                       limit_mm_per_prompt={"image": 0, "video": 0}, skip_mm_profiling=True, enable_prefix_caching=True)
         self.SP = SamplingParams
         self.tok = self.llm.get_tokenizer()
         self.name = "vanilla"
@@ -113,6 +119,12 @@ class VanillaScorer:
         sp = self.SP(max_tokens=max_new, temperature=0.0, skip_special_tokens=False, detokenize=False)
         outs = self.llm.generate([{"prompt_token_ids": p} for p in prompts], sp, use_tqdm=False)
         return [list(o.outputs[0].token_ids) for o in outs]
+
+    def candidate_logprobs(self, ids: list[int], cands: list[int]) -> list[float]:
+        """log p(c | ids) for each candidate next token (prefix caching makes the 2nd+ cheap)."""
+        sp = self.SP(max_tokens=1, prompt_logprobs=0, detokenize=False)
+        outs = self.llm.generate([{"prompt_token_ids": ids + [c]} for c in cands], sp, use_tqdm=False)
+        return [o.prompt_logprobs[-1][c].logprob for o, c in zip(outs, cands)]
 
 
 class PhotonScorer:
@@ -145,9 +157,31 @@ class PhotonScorer:
             self.tok = self.engine.tokenizer
         self.cfg = self.model.cfg
 
-    def _trim(self, ids: list[int]) -> list[int]:
+    def _trim(self, ids: list[int], keep_end: bool = False) -> list[int]:
         m = self.cfg.meta_context
-        return ids[: (len(ids) // m) * m]
+        n = (len(ids) // m) * m
+        return ids[len(ids) - n:] if keep_end else ids[:n]
+
+    def candidate_logprobs(self, ids: list[int], cands: list[int]) -> list[float]:
+        """log p(c | ids): hierarchy once over the (left-trimmed) prompt, then the distribution of the
+        first token of the next chunk from a window holding only the converter prefix."""
+        torch, model = self.torch, self.model
+        ids = self._trim(ids, keep_end=True)
+        x = torch.tensor(ids, device="cuda")[None]
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            state = model.init_state(x, "rec")
+            prefix = model.token_prefix(state)                                  # (1, R1, dim)
+            if self.backend == "hf":
+                hidden = model.backbone.decode(prefix)
+                lp = torch.log_softmax(model.backbone.logits(hidden[:, -1]).float(), -1)[0]
+                return [float(lp[c]) for c in cands]
+        bb = self.engine.backbone
+        R1 = model.R(1)
+        pre = prefix[0].to(bb.model_dtype).cpu()
+        reqs = [{"prompt_embeds": torch.cat([pre, torch.zeros(1, pre.shape[-1], dtype=pre.dtype)]),
+                 "prompt_token_ids": [0] * R1 + [c], "is_token_ids": [False] * R1 + [True]} for c in cands]
+        outs = bb.llm.generate(reqs, bb.SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False), use_tqdm=False)
+        return [o.prompt_logprobs[R1][c].logprob for o, c in zip(outs, cands)]
 
     def logprobs(self, ids: list[int]) -> np.ndarray:
         torch = self.torch
@@ -248,6 +282,30 @@ def run_ruler(scorer, cfg, results, save):
         save(results, complete=False)
 
 
+def run_mc(scorer, cfg, results, save):
+    from photon import mc
+    from photon.progress import Progress
+    letters = mc.letter_tokens(scorer.tok)
+    todo = [i for i in expected_ids(cfg) if i not in results]
+    prog = Progress(len(todo), label="mc")
+    for sub in cfg["subtasks"]:
+        qs = mc.select_questions(sub, scorer.tok, cfg["lengths"][0], cfg["n"], cfg["seed"], cfg["lang"])
+        for q in qs:
+            if q["id"] in results or q["id"] not in todo:
+                continue
+            lp = scorer.candidate_logprobs(q["prompt_ids"], letters)
+            pred = int(np.argmax(lp))
+            results[q["id"]] = {"source": sub, "tokens": q["tokens"], "answer": q["answer"], "pred": pred,
+                                "correct": pred == q["answer"], "logprobs": [float(v) for v in lp], "meta": q["meta"]}
+            prog.update(prog.done + 1)
+            acc = np.mean([r["correct"] for r in results.values() if r.get("source") == sub])
+            print(prog.line(), f"{sub} acc so far {acc:.2f}", flush=True)
+            save(results, complete=False)
+        missing = [i for i in todo if i.startswith(sub + "/") and i not in results]
+        for i in missing:
+            results[i] = {"source": sub, "skipped": "no question fits the length budget"}
+
+
 def run_model(args):
     cfg = task_config(args)
     path = cache_path(args.task, args.model, cfg)
@@ -262,7 +320,7 @@ def run_model(args):
         scorer = PhotonScorer(args.model, backend=args.photon_backend, max_len=max_len)
     extra = {"photon_backend": args.photon_backend if args.model != "vanilla" else None}
     save = lambda res, complete: write_cache(path, args.model, cfg, res, complete, extra)
-    (run_ctxloss if args.task == "ctxloss" else run_ruler)(scorer, cfg, results, save)
+    {"ctxloss": run_ctxloss, "ruler": run_ruler, "mc": run_mc}[args.task](scorer, cfg, results, save)
     save(results, complete=True)
     print(f"wrote {path}")
 
@@ -296,6 +354,20 @@ def report(args):
             print(f"{'delta':>12} | " + " | ".join(_col(caches[n], L, "delta") for n in names)
                   + "   <- loss saved by context beyond the last 1024 tokens (higher = more context used)")
             print(f"{'n docs':>12} | " + " | ".join(f"{sum(1 for r in caches[n]['results'].values() if r.get('length') == L and 'bins' in r):>22}" for n in names))
+    elif args.task == "mc":
+        print(f"\n== mc (max {cfg['lengths'][0]} tokens, n={cfg['n']}): accuracy (chance 0.25)")
+        print(f"{'source':>12} {'n':>4} {'mean tok':>9} | " + " | ".join(f"{n:>22}" for n in names))
+        for sub in cfg["subtasks"]:
+            row, cnt, toks = [], 0, 0
+            for n in names:
+                rs = [r for r in caches[n]["results"].values() if r.get("source") == sub and "correct" in r]
+                cnt = max(cnt, len(rs)); toks = int(np.mean([r["tokens"] for r in rs])) if rs else toks
+                row.append(f"{np.mean([r['correct'] for r in rs]):22.3f}" if rs else f"{'-':>22}")
+            print(f"{sub:>12} {cnt:>4} {toks:>9} | " + " | ".join(row))
+        for n in names:
+            c = caches[n]
+            print(f"  {n}: {sum('correct' in r for r in c['results'].values())} scored, complete={c['complete']}, written {c['written']}")
+        return
     else:
         print(f"\n== ruler ({cfg['lang']}, n={cfg['n']}): recall")
         print(f"{'task':>18} {'L':>6} | " + " | ".join(f"{n:>22}" for n in names))
@@ -325,7 +397,7 @@ def _col(cache, L, key):
 
 # ----------------------------------------------------------------------------- main
 def add_args(ap):
-    ap.add_argument("--task", choices=["ctxloss", "ruler"], required=True)
+    ap.add_argument("--task", choices=["ctxloss", "ruler", "mc"], required=True)
     ap.add_argument("--models", default="vanilla", help="comma list: vanilla and/or adapter directories")
     ap.add_argument("--lengths", default="4096,8192,16384")
     ap.add_argument("--n", type=int, default=16)

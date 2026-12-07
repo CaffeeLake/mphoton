@@ -136,3 +136,47 @@ def test_ruler_run_and_report(tmp_path, monkeypatch, tok, fake_long, capsys):
     args.models = "vanilla"
     longeval.report(args)
     assert "niah_single" in capsys.readouterr().out
+
+
+def test_mc_candidate_logprobs_and_report(tmp_path, monkeypatch, tok, capsys):
+    """candidate_logprobs on the HF path (scratch model, CPU) equals the model's own next-token
+    distribution; the mc runner/report work with cached questions and a fake scorer."""
+    from photon import mc
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    model = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).eval()
+    m = cfg.meta_context
+    ids = torch.randint(0, cfg.vocab_size, (m * 2 + 3,)).tolist()
+    trimmed = ids[len(ids) - m * 2:]
+    x = torch.tensor(trimmed)[None]
+    with torch.no_grad():
+        state = model.init_state(x, "rec")
+        hidden = model.backbone.decode(model.token_prefix(state))
+        lp = torch.log_softmax(model.backbone.logits(hidden[:, -1]).float(), -1)[0]
+        # reference: teacher-forced logits of the first token of the next chunk
+        ref = torch.log_softmax(model(torch.tensor(trimmed + [5] * m)[None], return_logits=True).logits[0, m * 2].float(), -1)
+    assert torch.allclose(lp, ref, atol=1e-4)
+
+    # runner + report with cached questions
+    monkeypatch.setattr(longeval, "CACHE_DIR", tmp_path / "bench_cache")
+    monkeypatch.setattr(data, "CACHE", tmp_path); monkeypatch.setattr(mc, "CACHE", tmp_path)
+    qs = [{"id": f"quality/0/{i}", "source": "quality", "prompt_ids": [1, 2, 3], "tokens": 3, "answer": i % 4, "meta": {}}
+          for i in range(3)]
+    (tmp_path / "mc_quality_1024_3_0.json").write_text(json.dumps(qs))
+
+    class S:
+        def __init__(self, t):
+            self.tok = t
+        def candidate_logprobs(self, ids, cands):
+            return [0.0, -1.0, -2.0, -3.0]            # always predicts A
+    args = type("A", (), {})(); args.task, args.lengths, args.n, args.seed, args.lang, args.subtasks = "mc", "1024", 3, 0, "en", "quality"
+    cfg2 = longeval.task_config(args)
+    path = longeval.cache_path("mc", "vanilla", cfg2)
+    res = {}
+    longeval.run_mc(S(tok), cfg2, res, lambda r, complete: longeval.write_cache(path, "vanilla", cfg2, r, complete))
+    assert [res[f"quality/0/{i}"]["correct"] for i in range(3)] == [True, False, False]
+    longeval.write_cache(path, "vanilla", cfg2, res, True)
+    args.models = "vanilla"
+    longeval.report(args)
+    out = capsys.readouterr().out
+    assert "quality" in out and "0.333" in out
