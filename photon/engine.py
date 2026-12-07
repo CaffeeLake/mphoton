@@ -78,7 +78,8 @@ class PhotonEngine:
     @classmethod
     def from_adapter(cls, adapter_dir: str | Path, max_num_seqs: int = 128, kv_headroom_gib: float = 4.0,
                      max_model_len: int | None = None, enforce_eager: bool = False,
-                     max_total_tokens: int | None = None, kv_cache_memory_bytes: int | None = None) -> "PhotonEngine":
+                     max_total_tokens: int | None = None, kv_cache_memory_bytes: int | None = None,
+                     block_size: int | None = None) -> "PhotonEngine":
         """``max_total_tokens`` (SGLang's --max-total-tokens): cap on context tokens (prompt + max_tokens,
         reserved at admission) summed over live sequences; also sizes vLLM's KV pool so that it holds one
         token window per possible live sequence, unless ``kv_cache_memory_bytes`` is given explicitly."""
@@ -89,10 +90,12 @@ class PhotonEngine:
             # budget one 64-token block per sequence, for as many sequences as the token cap allows
             n_seqs = max(1, min(max_num_seqs, max_total_tokens // window))
             per_tok = InklingVLLMBackbone.estimate_kv_bytes_per_token(meta["base_model"])
-            kv_cache_memory_bytes = n_seqs * 64 * per_tok + 256 * 2**20
+            page = block_size or 64
+            kv_cache_memory_bytes = n_seqs * -(-window // page) * page * per_tok + 256 * 2**20
         backbone = InklingVLLMBackbone(meta["base_model"], max_model_len=max_model_len or max(64, window + 16),
                                        max_num_seqs=max_num_seqs, kv_headroom_gib=kv_headroom_gib,
-                                       enforce_eager=enforce_eager, kv_cache_memory_bytes=kv_cache_memory_bytes)
+                                       enforce_eager=enforce_eager, kv_cache_memory_bytes=kv_cache_memory_bytes,
+                                       block_size=block_size)
         model = PhotonModel(cfg, backbone)
         missing, unexpected = model.load_state_dict(weights, strict=False)
         assert not unexpected, unexpected[:5]

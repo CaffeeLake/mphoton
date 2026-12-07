@@ -509,12 +509,16 @@ def main():
                          "Also sizes the vLLM KV pool (one token window per admissible sequence).")
     ap.add_argument("--kv-cache-memory-gib", type=float, default=None,
                     help="explicit vLLM KV pool size (overrides the size derived from --max-total-tokens)")
+    ap.add_argument("--kv-block-size", type=int, default=None,
+                    help="vLLM KV page size in tokens (default: vLLM's choice, 64 for the attention groups); "
+                         "16 or 32 fits the ~20-token windows with less padding")
     ap.add_argument("--served-model-name", default="mphoton")
     args = ap.parse_args()
     MODEL_NAME = args.served_model_name
     kv_bytes = int(args.kv_cache_memory_gib * 2**30) if args.kv_cache_memory_gib else None
     ENGINE = PhotonEngine.from_adapter(args.adapter, max_num_seqs=args.max_num_seqs, kv_headroom_gib=args.kv_headroom_gib,
-                                       max_total_tokens=args.max_total_tokens, kv_cache_memory_bytes=kv_bytes)
+                                       max_total_tokens=args.max_total_tokens, kv_cache_memory_bytes=kv_bytes,
+                                       block_size=args.kv_block_size)
     print(f"vLLM KV pool: {ENGINE.backbone.kv_capacity_tokens()} tokens = "
           f"{ENGINE.backbone.kv_capacity_tokens() // ENGINE.window} token windows of {ENGINE.window}; "
           f"max_total_tokens {ENGINE.max_total_tokens}", flush=True)

@@ -65,6 +65,11 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [~] Lower compression: `runs/ink8x4` C=(8,4), R=(8,4), batch 8, window_fraction 1/16
   (same LLM tokens/step as ink16x4, 2x hierarchy tokens), 2600 steps, same WSD; started
   12-07 15:13, 12.2 s/step, ETA ~23:50 JST. Compare PPL / needle against ink16x4 at 2600.
+- [x] Chat-format training data: `data.py` chat corpora with assistant masks (ultrachat en 12M
+  tokens / magpie-sft ja 8M, val sets), `loss_mask` in the model, `--train-chat/--chat-fraction`
+  in train.py, local-JSONL source for self-distilled turns (`scripts/distill_chat.py`, GPU, to run).
+- [x] `tool_choice` enforced by prefilling the model turn (named function / required / none).
+- [x] `--kv-block-size` plumbing for vLLM (untested until the GPU is free).
 - [ ] Feed the encoder a mid-layer LLM hidden state instead of the embedding
   (richer X^(0); costs one partial LLM pass at prefill).
 - [ ] vLLM path: keep one engine request alive per sequence and append chunks

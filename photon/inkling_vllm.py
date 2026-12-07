@@ -70,13 +70,17 @@ class InklingVLLMBackbone(Backbone):
     def __init__(self, model_id: str = "../Inkling-2-Mini-Uncensored-V1", max_model_len: int = 4096,
                  gpu_memory_utilization: float | None = None, max_num_seqs: int = 64,
                  kv_headroom_gib: float = 6.0, enforce_eager: bool = False,
-                 kv_cache_memory_bytes: int | None = None):
+                 kv_cache_memory_bytes: int | None = None, block_size: int | None = None):
         super().__init__()
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         _patch_prompt_embeds_refusal()
         from vllm import LLM, SamplingParams
 
         extra = {}
+        if block_size is not None:
+            # smaller KV pages: the token window is R_1 + C_1 (~20) tokens, vLLM's default 64-token
+            # pages for the attention groups waste ~3/4 of every window's allocation
+            extra["block_size"] = int(block_size)
         if kv_cache_memory_bytes is not None:
             # explicit KV pool (vLLM's --kv-cache-memory-bytes); gpu_memory_utilization is then ignored by vLLM
             extra["kv_cache_memory_bytes"] = int(kv_cache_memory_bytes)

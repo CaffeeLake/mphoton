@@ -130,15 +130,21 @@ def build_chat_corpus(name: str, tokenizer, target_tokens: int, seq_len: int, me
     out_ids, out_mask = CACHE / f"{name}.chat.bin", CACHE / f"{name}.mask.bin"
     if out_ids.exists():
         return out_ids
-    repo, kw, column = CHAT_SOURCES[source or name]
-    ds = iter(load_dataset(repo, streaming=True, **kw))
+    src = source or name
+    if src.endswith(".jsonl"):
+        # local file: one {"messages": [...]} per line (e.g. written by scripts/distill_chat.py)
+        repo, kw, column = src, {}, "messages"
+        ds = iter(json.loads(line) for line in open(src) if line.strip())
+    else:
+        repo, kw, column = CHAT_SOURCES[src]
+        ds = iter(load_dataset(repo, streaming=True, **kw))
     for _ in range(skip_docs):
         next(ds)
     pad = tokenizer.pad_token_id
     ids_buf, mask_buf = [], []
     total_tokens = total_mask = n_docs = n_trunc = 0
     for ex in ds:
-        msgs = [{"role": m["role"], "content": m["content"]} for m in ex[column]
+        msgs = [{k: m[k] for k in ("role", "content", "reasoning_content") if k in m} for m in ex[column]
                 if m.get("role") in ("system", "user", "assistant") and isinstance(m.get("content"), str)]
         if not msgs or msgs[0]["role"] == "assistant":
             continue
@@ -147,15 +153,16 @@ def build_chat_corpus(name: str, tokenizer, target_tokens: int, seq_len: int, me
             msgs = msgs[:-1]
         if len(msgs) < 2:
             continue
+        effort = ex.get("reasoning_effort", reasoning_effort)
         r = tokenizer.apply_chat_template(msgs, tokenize=True, return_dict=True, return_assistant_tokens_mask=True,
-                                          reasoning_effort=reasoning_effort)
+                                          reasoning_effort=effort)
         ids, mask = list(r["input_ids"]), list(r["assistant_masks"])
         if len(ids) > seq_len:
             # drop trailing turns until it fits; if even the first exchange does not, hard-truncate
             while len(msgs) > 2 and len(ids) > seq_len:
                 msgs = msgs[:-2]
                 r = tokenizer.apply_chat_template(msgs, tokenize=True, return_dict=True,
-                                                  return_assistant_tokens_mask=True, reasoning_effort=reasoning_effort)
+                                                  return_assistant_tokens_mask=True, reasoning_effort=effort)
                 ids, mask = list(r["input_ids"]), list(r["assistant_masks"])
             if len(ids) > seq_len:
                 ids, mask = ids[:seq_len], mask[:seq_len]
