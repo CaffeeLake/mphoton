@@ -6,3 +6,4 @@ data/cache/
 *.pt
 *.safetensors
 .pytest_cache/
+models/

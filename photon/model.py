@@ -404,6 +404,37 @@ class PhotonModel(nn.Module):
             known = ids[:, :0]
         return torch.cat(out, dim=1)
 
+    # ------------------------------------------- per-sequence API (engines / servers)
+    @torch.no_grad()
+    def init_state(self, prompt_ids: torch.Tensor, mode: str = "rec") -> GenState:
+        """Hierarchical prefill of one or more prompts; the token level is left to the caller."""
+        state, _ = self.prefill(prompt_ids, mode, token_level=False)
+        return state
+
+    @torch.no_grad()
+    def token_prefix(self, state: GenState) -> torch.Tensor:
+        """U^(1) of the latent conditioning the open token chunk: (B, R_1, dim)."""
+        return self.converter(1)(self._cond1(state).unsqueeze(1))[:, 0]
+
+    def open_chunk_tokens(self, state: GenState) -> torch.Tensor:
+        """Token ids already in the open chunk, (B, r) with 0 <= r < C_1."""
+        if not state.tokens_in_chunk:
+            return torch.zeros(state.B, 0, dtype=torch.long, device=self.start[0].device)
+        return torch.stack(state.tokens_in_chunk, 1)
+
+    @torch.no_grad()
+    def push_tokens(self, state: GenState, ids: torch.Tensor) -> None:
+        """Append generated/consumed token ids (B, n) to the open chunk; every completed chunk is
+        summarised by C^(1) and propagated up the hierarchy (RecGen or HierGen per ``state.mode``)."""
+        for i in range(ids.shape[1]):
+            state.tokens_in_chunk.append(ids[:, i])
+            state.generated += 1
+            if len(state.tokens_in_chunk) == self.C(1):
+                chunk = torch.stack(state.tokens_in_chunk, 1)
+                state.tokens_in_chunk = []
+                a = self.chunker(1)(self.backbone.encoder_embed(chunk))
+                self._push_unit(state, 1, a)
+
     # --------------------------------------------------------------- memory
     def kv_bytes(self, state: GenState) -> dict[str, int]:
         d = state.cache_bytes(self)

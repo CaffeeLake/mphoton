@@ -130,3 +130,18 @@ def test_config_roundtrip(tmp_path):
     from photon.config import PhotonConfig
     cfg2 = PhotonConfig.load(tmp_path / "c.json")
     assert cfg2.to_dict() == cfg.to_dict()
+
+
+def test_per_sequence_api_matches_generate():
+    cfg, model = make(2)
+    prompt = torch.randint(0, cfg.vocab_size, (1, 5))
+    ref = model.generate(prompt, 20, mode="rec", chunked=True)
+    state = model.init_state(prompt, "rec")
+    out = []
+    while len(out) < 20:
+        known = model.open_chunk_tokens(state)
+        n_new = min(cfg.chunk_sizes[0] - known.shape[1], 20 - len(out))
+        new = model.backbone.generate_chunk(model.token_prefix(state), known, n_new)
+        model.push_tokens(state, new)
+        out += [new[:, i] for i in range(n_new)]
+    assert torch.equal(torch.stack(out, 1), ref)

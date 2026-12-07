@@ -1,0 +1,212 @@
+"""PhotonEngine: serve a PHOTON adapter on top of the frozen, still-quantised LLM in vLLM.
+
+The LLM never sees more than one token chunk at a time. Every chunk is a vLLM
+request whose prompt is ``R_1`` embedding rows (converter output, passed as
+``prompt_embeds``) followed by the tokens already in the chunk; vLLM decodes the
+rest of the chunk. Sequences are *not* in lockstep: the engine is stepped
+continuously, a sequence whose chunk finished immediately gets its hierarchy
+updated (RecGen or HierGen) and its next chunk request queued, while the others
+keep decoding. EOS / stop tokens end a sequence mid-chunk.
+
+Memory: vLLM's KV cache holds at most ``R_1 + C_1`` tokens per active sequence,
+whatever the prompt length; the context lives in the hierarchy's own caches
+(``GenState``), which are plain torch tensors in this process.
+
+  engine = PhotonEngine.from_adapter("models/photon-ink16x4-s1700")
+  for req_id, new_ids, finished in engine.run([...]): ...
+"""
+
+from __future__ import annotations
+
+import itertools
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterator
+
+import torch
+
+from .export import load_adapter
+from .inkling_vllm import InklingVLLMBackbone
+from .model import GenState, PhotonModel
+
+
+@dataclass
+class GenParams:
+    max_tokens: int = 256
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = -1
+    seed: int | None = None
+    stop_token_ids: list[int] = field(default_factory=list)
+    ignore_eos: bool = False
+    mode: str = "rec"            # "rec" (RecGen) | "hier" (HierGen)
+
+
+@dataclass
+class Seq:
+    req_id: str
+    params: GenParams
+    state: GenState
+    prompt_len: int
+    generated: list[int] = field(default_factory=list)
+    sub_id: str | None = None          # current vLLM request id
+    sub_seen: int = 0                  # tokens of the current sub-request already consumed
+    sub_budget: int = 0
+    finished: bool = False
+    finish_reason: str | None = None
+    t_start: float = field(default_factory=time.time)
+    t_first: float | None = None
+
+
+class PhotonEngine:
+    def __init__(self, model: PhotonModel, backbone: InklingVLLMBackbone, eos_token_id: int | None):
+        self.model = model
+        self.backbone = backbone
+        self.llm_engine = backbone.llm.llm_engine
+        self.SamplingParams = backbone.SamplingParams
+        self.eos_token_id = eos_token_id
+        self.seqs: dict[str, Seq] = {}
+        self.sub_to_seq: dict[str, str] = {}
+        self._ids = itertools.count()
+        self.C1, self.R1 = model.C(1), model.R(1)
+        self.device = next(p for n, p in model.named_parameters() if not n.startswith("backbone.")).device
+
+    # ------------------------------------------------------------------ setup
+    @classmethod
+    def from_adapter(cls, adapter_dir: str | Path, max_num_seqs: int = 128, kv_headroom_gib: float = 4.0,
+                     max_model_len: int | None = None, enforce_eager: bool = False) -> "PhotonEngine":
+        cfg, weights, meta = load_adapter(adapter_dir)
+        window = cfg.prefix_lens[0] + cfg.chunk_sizes[0]
+        backbone = InklingVLLMBackbone(meta["base_model"], max_model_len=max_model_len or max(64, window + 16),
+                                       max_num_seqs=max_num_seqs, kv_headroom_gib=kv_headroom_gib,
+                                       enforce_eager=enforce_eager)
+        model = PhotonModel(cfg, backbone)
+        missing, unexpected = model.load_state_dict(weights, strict=False)
+        assert not unexpected, unexpected[:5]
+        assert all(k.startswith("backbone.") for k in missing), missing[:5]
+        for n, p in model.named_parameters():
+            if not n.startswith("backbone."):
+                p.data = p.data.to("cuda", torch.bfloat16)
+        model.eval()
+        eos = backbone.llm.llm_engine.model_config.hf_config.eos_token_id
+        eng = cls(model, backbone, eos if isinstance(eos, int) else None)
+        eng.meta = meta
+        return eng
+
+    @property
+    def tokenizer(self):
+        return self.backbone.llm.get_tokenizer()
+
+    # --------------------------------------------------------------- requests
+    def add_request(self, prompt_ids: list[int], params: GenParams, req_id: str | None = None) -> str:
+        req_id = req_id or f"photon-{next(self._ids)}"
+        ids = torch.tensor(prompt_ids, dtype=torch.long, device=self.device)[None]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            state = self.model.init_state(ids, params.mode)
+        seq = Seq(req_id=req_id, params=params, state=state, prompt_len=len(prompt_ids))
+        self.seqs[req_id] = seq
+        self._start_chunk(seq)
+        return req_id
+
+    def abort(self, req_id: str) -> None:
+        seq = self.seqs.pop(req_id, None)
+        if seq and seq.sub_id:
+            self.llm_engine.abort_request([seq.sub_id])
+            self.sub_to_seq.pop(seq.sub_id, None)
+
+    def _start_chunk(self, seq: Seq) -> None:
+        p = seq.params
+        remaining = p.max_tokens - len(seq.generated)
+        known = self.model.open_chunk_tokens(seq.state)                       # (1, r)
+        n_new = min(self.C1 - known.shape[1], remaining)
+        if n_new <= 0:
+            self._finish(seq, "length")
+            return
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            prefix = self.model.token_prefix(seq.state)[0].to(self.backbone.model_dtype).cpu()   # (R, dim)
+        r = known.shape[1]
+        embeds = prefix if r == 0 else torch.cat([prefix, torch.zeros(r, prefix.shape[1], dtype=prefix.dtype)], 0)
+        prompt = {"prompt_embeds": embeds, "prompt_token_ids": [0] * self.R1 + known[0].tolist(),
+                  "is_token_ids": [False] * self.R1 + [True] * r}
+        stops = list(p.stop_token_ids)
+        if not p.ignore_eos and self.eos_token_id is not None and self.eos_token_id not in stops:
+            stops.append(self.eos_token_id)
+        sp = self.SamplingParams(max_tokens=n_new, temperature=p.temperature, top_p=p.top_p, top_k=p.top_k,
+                                 seed=p.seed, stop_token_ids=stops or None, ignore_eos=p.ignore_eos,
+                                 skip_special_tokens=False, detokenize=False)
+        sub_id = f"{seq.req_id}/c{len(seq.generated) // self.C1}"
+        self.llm_engine.add_request(sub_id, prompt, sp)
+        seq.sub_id, seq.sub_seen, seq.sub_budget = sub_id, 0, n_new
+        self.sub_to_seq[sub_id] = seq.req_id
+
+    def _finish(self, seq: Seq, reason: str) -> None:
+        seq.finished, seq.finish_reason = True, reason
+        if seq.sub_id:
+            self.sub_to_seq.pop(seq.sub_id, None)
+            seq.sub_id = None
+
+    # ------------------------------------------------------------------- step
+    def has_unfinished(self) -> bool:
+        return any(not s.finished for s in self.seqs.values())
+
+    def step(self) -> list[tuple[str, list[int], bool]]:
+        """One vLLM step; returns (req_id, new token ids, finished) for sequences that progressed."""
+        if not self.llm_engine.has_unfinished_requests():
+            return []
+        events: list[tuple[str, list[int], bool]] = []
+        for out in self.llm_engine.step():
+            req_id = self.sub_to_seq.get(out.request_id)
+            if req_id is None:
+                continue
+            seq = self.seqs[req_id]
+            toks = list(out.outputs[0].token_ids)
+            new = toks[seq.sub_seen:]
+            seq.sub_seen = len(toks)
+            if new:
+                if seq.t_first is None:
+                    seq.t_first = time.time()
+                seq.generated.extend(new)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    self.model.push_tokens(seq.state, torch.tensor(new, dtype=torch.long, device=self.device)[None])
+            if out.finished:
+                self.sub_to_seq.pop(out.request_id, None)
+                seq.sub_id = None
+                stop_hit = (out.outputs[0].finish_reason == "stop") or (
+                    bool(new) and not seq.params.ignore_eos and new[-1] == self.eos_token_id)
+                if stop_hit:
+                    self._finish(seq, "stop")
+                elif len(seq.generated) >= seq.params.max_tokens:
+                    self._finish(seq, "length")
+                else:
+                    self._start_chunk(seq)
+            if new or seq.finished:
+                events.append((req_id, new, seq.finished))
+        return events
+
+    def run(self, prompts: list[list[int]], params: GenParams | list[GenParams]) -> Iterator[tuple[str, list[int], bool]]:
+        """Submit all prompts, then yield events until every sequence has finished."""
+        plist = params if isinstance(params, list) else [params] * len(prompts)
+        ids = [self.add_request(p, pr) for p, pr in zip(prompts, plist)]
+        pending = set(ids)
+        while pending:
+            for ev in self.step():
+                yield ev
+                if ev[2]:
+                    pending.discard(ev[0])
+            if pending and not self.llm_engine.has_unfinished_requests():
+                raise RuntimeError("engine idle with pending sequences")
+
+    def generate(self, prompts: list[list[int]], params: GenParams | list[GenParams]) -> list[Seq]:
+        ids = []
+        for ev in self.run(prompts, params):
+            pass
+        return [self.seqs[r] for r in list(self.seqs)[-len(prompts):]]
+
+    def pop(self, req_id: str) -> Seq:
+        return self.seqs.pop(req_id)
+
+    # ---------------------------------------------------------------- memory
+    def hierarchy_kv_bytes(self, req_id: str) -> int:
+        d = self.seqs[req_id].state.cache_bytes(self.model)
+        return d["encoder"] + d["decoder"]
