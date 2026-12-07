@@ -226,6 +226,37 @@ sequences could not be in flight. 2,985 en conversations (2,984 with a thinking 
 2.0k chars) are in `data/cache/distill_en.jsonl` and usable. `distill_chat.py` now sizes the KV
 pool explicitly (`--kv-gib`, default batch x (prompt+answer) MiB, capped 24 GiB).
 
+## 3h. Long-context evaluation (`longeval.py`, 12-08 08:27, after the 3e fix)
+
+ctxloss, 16 docs each, mean token loss (lower better) and **delta** = loss of the last 512
+tokens given only the previous 512 minus given the whole document:
+
+| | vanilla | ink16x4@2600 | ink8x4@2600 |
+|---|---|---|---|
+| en L=4096: tail_full / delta | 2.16 / **+0.124** | 3.89 / -0.003 | 4.14 / -0.002 |
+| en L=8192: tail_full / delta | 2.16 / **+0.109** | 3.87 / -0.000 | 4.10 / +0.001 |
+| ja L=4096: tail_full / delta | 1.66 / +0.043 | 2.98 / +0.003 | 3.20 / -0.002 |
+| ja L=8192: tail_full / delta | 1.54 / **+0.104** | 2.97 / +0.001 | 3.22 / -0.006 |
+
+RULER recall, n=20 per cell, 4k / 8k: vanilla en ALL 0.89 / 0.87 (NIAH 1.00, vt 0.42/0.33,
+cwe 0.96/1.00, fwe 0.97/0.88), ja ALL 0.83 / 0.83; **both adapters 0.00 on every task** at
+both lengths and languages (outputs are fluent off-topic text: "The Gospel of John ...").
+
+Reading: the delta is the decisive number. The adapters' loss on the last 512 tokens is
+*identical* whether they see 512 or 8192 tokens of context - the hierarchy currently transmits
+nothing from beyond the local window to the token decoder; the PPL gap to vanilla (3.9 vs 2.2)
+is the price of losing even the previous 1k tokens. Position bins are flat for all three
+models (PG-19 prose has no within-book position effect at this scale). This is the needle 0/3
+result made quantitative, and it holds at 4k and 8k equally, so 16k runs would add nothing
+until the delta moves; the user's 4k/8k-first decision stands.
+
+Implication for the next run: the problem is not chunk size (8x4 is worse) but what reaches
+U^(1). Candidates in order: (1) recursive/consistency pressure is present (rec loss 0.008) yet
+the token loss gradient through the frozen LLM into a 4-vector prefix is weak - try a larger
+R_1 (16 prefix rows = one full extra chunk of "soft tokens"), (2) mid-layer X^(0)
+(`--encoder-layers 6`), (3) chat/distilled data so the targets *require* the context (NIAH-like
+retrieval appears in SFT data; web text rarely needs >1k tokens back).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

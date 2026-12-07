@@ -91,9 +91,9 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   cache per (task, model, fingerprint), resume, `report` offline, child process per model.
   Data: `long_en` (PG-19, 48 books, all >= 16k tokens, 41 >= 32k), `long_ja` (ja Wikipedia, 48,
   13 >= 32k). Tests: generator, cache/resume/report, scorer == logits.
-- [~] Run on GPU (queued in `scripts/overnight.sh` after training): vanilla, ink16x4@2600,
-  ink8x4@2600 at **4k/8k first** (en, ja; user: decide on 16k after seeing these); verify the vLLM
-  prompt_logprobs-with-prompt_embeds path (fallback `--photon-backend hf`).
+- [x] Run on GPU: vanilla, ink16x4@2600, ink8x4@2600 at 4k/8k (en, ja): HANDOVER 3h. Adapters
+  carry no far context (delta 0.00, RULER 0.00); 16k deferred (would add nothing yet).
+- [x] Found + fixed the vLLM mixed-prompt key bug on the way (HANDOVER 3e).
 - [x] `mc` task: QuALITY (60 q, ~7.4k tok) and LongBench-v2 (23 q fit in 16k) by answer-letter
   logprob; question sets pre-selected and cached. Not scheduled for now (user).
 
