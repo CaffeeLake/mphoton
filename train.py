@@ -56,8 +56,9 @@ def build(args):
         backbone = ScratchBackbone(cfg, cfg.token_decoder)
     else:
         from photon.inkling_hf import InklingHFBackbone
-        backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=True)
+        backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=True, encoder_layers=args.encoder_layers)
         cfg = make_config(args, backbone.dim, backbone.enc_dim, backbone.vocab_size)
+        cfg.encoder_layers = args.encoder_layers
     model = PhotonModel(cfg, backbone)
     return cfg, model
 
@@ -97,6 +98,7 @@ def main():
     ap.add_argument("--scratch-dim", type=int, default=512)
     ap.add_argument("--scratch-enc-dim", type=int, default=256)
     ap.add_argument("--alpha", type=float, default=0.3)
+    ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")

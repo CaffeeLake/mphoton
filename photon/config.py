@@ -58,6 +58,7 @@ class PhotonConfig:
     vocab_size: int = 32000            # scratch backbone only
     tie_scratch_embeddings: bool = False
     token_decoder: TransformerConfig | None = None   # scratch backbone only
+    encoder_layers: int = 0            # Inkling backbone: X^(0) = hidden after this many pre-loop LLM layers (0 = embedding)
 
     # ------------------------------------------------------------------ helpers
     @property

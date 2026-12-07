@@ -30,7 +30,7 @@ MODEL_ID = "../Inkling-2-Mini-Uncensored-V1"
 
 def load_run(run: Path):
     cfg = PhotonConfig.load(run / "config.json")
-    backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=False)
+    backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0))
     model = PhotonModel(cfg, backbone)
     state = torch.load(run / "last.pt", map_location="cpu")
     missing, unexpected = model.load_state_dict(state["model"], strict=False)

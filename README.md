@@ -95,7 +95,8 @@ given the whole document — the information a model actually extracts from the 
 variable tracking, common- and frequent-words extraction; `--lang ja` uses Japanese filler and
 wording). Both are chosen because mPHOTON's cost is in decoding, not prefill, and because the
 question is whether compressed context is retained; MMLU-style short prompts do not test that.
-Each model runs in a child process (one engine resident at a time); vanilla is scored through
+`mc` scores QuALITY / LongBench-v2 four-way questions by the log-prob of the answer letter
+(one hierarchy pass per question, no decoding). Each model runs in a child process (one engine resident at a time); vanilla is scored through
 vLLM `prompt_logprobs`, mPHOTON through chunk-parallel vLLM windows (`--photon-backend hf` for
 the transformers path). (base model stays NVFP4)
 

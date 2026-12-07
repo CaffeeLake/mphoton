@@ -84,6 +84,9 @@ class PhotonEngine:
         reserved at admission) summed over live sequences; also sizes vLLM's KV pool so that it holds one
         token window per possible live sequence, unless ``kv_cache_memory_bytes`` is given explicitly."""
         cfg, weights, meta = load_adapter(adapter_dir)
+        if getattr(cfg, "encoder_layers", 0):
+            raise NotImplementedError("adapter uses mid-layer encoder input (encoder_layers > 0); the vLLM backbone "
+                                      "cannot compute it - use the HF backbone (eval.py / --photon-backend hf)")
         window = cfg.prefix_lens[0] + cfg.chunk_sizes[0]
         if max_total_tokens is not None and kv_cache_memory_bytes is None:
             # the LLM holds at most `window` tokens per live sequence; blocks are up to 64 tokens, so

@@ -24,8 +24,12 @@ class InklingHFBackbone(Backbone):
     def __init__(self, model_id: str = "../Inkling-2-Mini-Uncensored-V1", device: str = "cuda",
                  dtype: torch.dtype = torch.bfloat16, experts_implementation: str | None = None,
                  activation_checkpointing: bool = True, drop_vision: bool = True,
-                 packed_experts: bool = True, use_triton: bool = True):
+                 packed_experts: bool = True, use_triton: bool = True, encoder_layers: int = 0):
+        """``encoder_layers`` > 0 makes ``encoder_embed`` return the hidden state after that many
+        pre-loop LLM layers instead of the embedding (richer X^(0) for the hierarchy; costs a
+        partial LLM pass over the full sequence at training and prefill time)."""
         super().__init__()
+        self.encoder_layers = encoder_layers
         from transformers import AutoModelForImageTextToText
 
         if packed_experts:
@@ -58,7 +62,40 @@ class InklingHFBackbone(Backbone):
     # -- embeddings ---------------------------------------------------------
     def encoder_embed(self, ids):
         with torch.no_grad():
+            if self.encoder_layers > 0:
+                return self.pre_loop_hidden(self.text.embed_tokens(ids), self.encoder_layers)
             return self.text.embed_tokens(ids)
+
+    def pre_loop_hidden(self, inputs_embeds: torch.Tensor, n_layers: int) -> torch.Tensor:
+        """Hidden state after the first ``n_layers`` (<= loop start, 6) decoder layers, no cache.
+
+        Layers 0..5 run exactly once with full/sliding attention over the given sequence, so they
+        form a clean prefix of the model (the loop restarts from layer 5's output). Returns the
+        layer output stream; the parallel ``block_states`` stack is dropped, which is what makes
+        this a *feature extractor* rather than a resumable prefix. Mirrors
+        Inkling2LoopTextModel.forward's pre-loop section."""
+        from transformers.masking_utils import (create_causal_mask, create_recurrent_attention_mask,
+                                                create_sliding_window_causal_mask)
+        from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+        text = self.text
+        assert 0 < n_layers <= text.config.loop_layer_index_start, n_layers
+        x = inputs_embeds.to(self.model_dtype)
+        position_ids = torch.arange(x.shape[1], device=x.device).unsqueeze(0)
+        mk = {"config": text.config, "inputs_embeds": x, "attention_mask": None, "cache": None, "position_ids": position_ids}
+        masks = {"full_attention": create_causal_mask(**mk), "sliding_attention": create_sliding_window_causal_mask(**mk),
+                 "linear_attention": create_recurrent_attention_mask(**mk)}
+        rel = {"full_attention": get_relative_distance(x, None, is_sliding=False),
+               "sliding_attention": get_relative_distance(x, None, is_sliding=True)}
+        hidden = x
+        block_states = x.new_zeros(*x.shape[:-1], 0, x.shape[-1])
+        for layer in text.layers[:n_layers]:
+            new_hidden = layer(hidden, block_states, attention_mask=masks[layer.attention_type],
+                               relative_distance=rel[layer.attention_type], conv_mask=masks["linear_attention"],
+                               cache=None, position_ids=position_ids)
+            if layer.is_block_boundary:
+                block_states = torch.cat([block_states, hidden.unsqueeze(-2)], dim=-2)
+            hidden = new_hidden
+        return hidden
 
     def decoder_embed(self, ids):
         with torch.no_grad():

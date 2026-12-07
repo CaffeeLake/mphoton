@@ -107,6 +107,8 @@ class InklingVLLMBackbone(Backbone):
         self.kv_cfg = self.llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_config
 
     # -- embeddings ---------------------------------------------------------
+    # NOTE: adapters trained with `encoder_layers > 0` (mid-layer X^(0)) need the HF backbone for
+    # the encoder side; vLLM exposes no partial forward. PhotonEngine refuses such adapters.
     @torch.no_grad()
     def encoder_embed(self, ids):
         shape = ids.shape

@@ -141,7 +141,7 @@ class PhotonScorer:
             from photon.inkling_hf import InklingHFBackbone
             from photon.model import PhotonModel
             cfg, weights, meta = load_adapter(adapter)
-            bb = InklingHFBackbone(meta["base_model"], activation_checkpointing=False)
+            bb = InklingHFBackbone(meta["base_model"], activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0))
             self.model = PhotonModel(cfg, bb)
             self.model.load_state_dict(weights, strict=False)
             for n, p in self.model.named_parameters():

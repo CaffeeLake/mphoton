@@ -70,8 +70,10 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   in train.py, local-JSONL source for self-distilled turns (`scripts/distill_chat.py`, GPU, to run).
 - [x] `tool_choice` enforced by prefilling the model turn (named function / required / none).
 - [x] `--kv-block-size` plumbing for vLLM (untested until the GPU is free).
-- [ ] Feed the encoder a mid-layer LLM hidden state instead of the embedding
-  (richer X^(0); costs one partial LLM pass at prefill).
+- [x] (code) Feed the encoder a mid-layer LLM hidden state: `InklingHFBackbone(encoder_layers=N)`
+  runs pre-loop layers 0..N-1 (N <= 6, cache-free, verified == stock forward on a tiny config);
+  `train.py --encoder-layers`, recorded in the adapter config. HF-backbone only (vLLM has no
+  partial forward; `PhotonEngine` refuses such adapters). [ ] train a run with it.
 - [ ] vLLM path: keep one engine request alive per sequence and append chunks
   instead of one request per chunk (DE overhead); 16-token KV blocks.
 - [ ] Train the recursive loss at level 1 in the LLM's own space (requires the
@@ -85,7 +87,8 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   13 >= 32k). Tests: generator, cache/resume/report, scorer == logits.
 - [ ] Run on GPU: vanilla, ink16x4@2600, ink8x4@2600 at 4k/8k/16k (en, ja); verify the vLLM
   prompt_logprobs-with-prompt_embeds path (fallback `--photon-backend hf`).
-- [ ] (later) LongBench-v2 / QuALITY multiple choice by answer-letter logprob.
+- [x] `mc` task: QuALITY (60 q, ~7.4k tok) and LongBench-v2 (23 q fit in 16k) by answer-letter
+  logprob; question sets pre-selected and cached. Queued after the first batch (`overnight2.sh`).
 
 ## 5. Docs
 
