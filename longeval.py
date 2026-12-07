@@ -98,11 +98,16 @@ class VanillaScorer:
 
     def __init__(self, max_len: int, max_num_seqs: int = 16):
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        import torch
         from vllm import LLM, SamplingParams
-        from photon.inkling_vllm import mem_available_gib
-        util = max(0.15, min(30.0, mem_available_gib() - 4) / 121.6)
+        # KV: ~1 MiB/token (12 groups x 2 MiB pages). vLLM validates weights+KV against
+        # `mem_get_info` free memory, which page cache deflates on this unified machine, so keep the
+        # pool at <= 24 GiB (weights 20 + KV 24 + slack < ~50 GiB) and let gpu_memory_utilization match.
+        kv_gib = min(24.0, max(8.0, max_num_seqs * (max_len + 128) * 1.1 / 1024))
+        total = torch.cuda.get_device_properties(0).total_memory / 2**30
         self.llm = LLM(model=BASE_MODEL, trust_remote_code=True, max_model_len=max_len + 128,
-                       gpu_memory_utilization=util, max_num_seqs=max_num_seqs, attention_backend="TRITON_ATTN",
+                       kv_cache_memory_bytes=int(kv_gib * 2**30), gpu_memory_utilization=min(0.6, (24 + kv_gib) / total),
+                       max_num_seqs=max_num_seqs, attention_backend="TRITON_ATTN",
                        limit_mm_per_prompt={"image": 0, "video": 0}, skip_mm_profiling=True, enable_prefix_caching=True)
         self.SP = SamplingParams
         self.tok = self.llm.get_tokenizer()
@@ -179,7 +184,7 @@ class PhotonScorer:
         R1 = model.R(1)
         pre = prefix[0].to(bb.model_dtype).cpu()
         reqs = [{"prompt_embeds": torch.cat([pre, torch.zeros(1, pre.shape[-1], dtype=pre.dtype)]),
-                 "prompt_token_ids": [0] * R1 + [c], "is_token_ids": [False] * R1 + [True]} for c in cands]
+                 "prompt_token_ids": [0] * R1 + [c], "prompt_is_token_ids": [False] * R1 + [True]} for c in cands]
         outs = bb.llm.generate(reqs, bb.SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False), use_tqdm=False)
         return [o.prompt_logprobs[R1][c].logprob for o, c in zip(outs, cands)]
 
@@ -209,7 +214,7 @@ class PhotonScorer:
         R1, C1 = model.R(1), model.C(1)
         chunks = x[0].view(-1, C1).cpu().tolist()
         reqs = [{"prompt_embeds": torch.cat([prefix[g], torch.zeros(C1, prefix.shape[-1], dtype=prefix.dtype)]),
-                 "prompt_token_ids": [0] * R1 + chunks[g], "is_token_ids": [False] * R1 + [True] * C1}
+                 "prompt_token_ids": [0] * R1 + chunks[g], "prompt_is_token_ids": [False] * R1 + [True] * C1}
                 for g in range(len(chunks))]
         sp = bb.SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False)
         outs = bb.llm.generate(reqs, sp, use_tqdm=False)

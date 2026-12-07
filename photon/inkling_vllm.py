@@ -138,7 +138,7 @@ class InklingVLLMBackbone(Backbone):
             if r:
                 embeds = torch.cat([embeds, torch.zeros(r, self.dim, dtype=prefix.dtype)], 0)
             reqs.append({"prompt_embeds": embeds, "prompt_token_ids": [0] * R + known[b],
-                         "is_token_ids": [False] * R + [True] * r})
+                         "prompt_is_token_ids": [False] * R + [True] * r})
         outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False)
         ids = [list(o.outputs[0].token_ids)[:n_new] for o in outs]
         assert all(len(x) == n_new for x in ids), [len(x) for x in ids]

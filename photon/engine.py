@@ -161,7 +161,7 @@ class PhotonEngine:
         r = known.shape[1]
         embeds = prefix if r == 0 else torch.cat([prefix, torch.zeros(r, prefix.shape[1], dtype=prefix.dtype)], 0)
         prompt = {"prompt_embeds": embeds, "prompt_token_ids": [0] * self.R1 + known[0].tolist(),
-                  "is_token_ids": [False] * self.R1 + [True] * r}
+                  "prompt_is_token_ids": [False] * self.R1 + [True] * r}
         stops = list(p.stop_token_ids)
         if not p.ignore_eos and self.eos_token_id is not None and self.eos_token_id not in stops:
             stops.append(self.eos_token_id)

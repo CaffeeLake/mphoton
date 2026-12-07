@@ -269,3 +269,17 @@ def test_tool_choice_prefill(client, tok):
     client.post("/v1/responses", json={"input": "x", "max_output_tokens": 8, "tool_choice": {"type": "function", "name": "get_weather"},
                                        "tools": [{"type": "function", "name": "get_weather", "parameters": {}}]})
     assert tok.decode(server.ENGINE.last_prompt[-12:]).endswith('"args":')
+
+
+def test_vllm_mixed_prompt_key_names():
+    """vLLM's mixed prompt schema: the mask key is `prompt_is_token_ids` (a wrong key is silently
+    ignored and the chunk tokens get overwritten by the padding rows - bit us once)."""
+    import inspect
+    from vllm.inputs.llm import EmbedsPrompt
+    keys = set(EmbedsPrompt.__annotations__)
+    assert {"prompt_embeds", "prompt_token_ids", "prompt_is_token_ids"} <= keys
+    import photon.engine, photon.inkling_vllm, longeval
+    for mod in (photon.engine, photon.inkling_vllm, longeval):
+        src = inspect.getsource(mod)
+        assert '"is_token_ids"' not in src, mod.__name__
+        assert '"prompt_is_token_ids"' in src, mod.__name__

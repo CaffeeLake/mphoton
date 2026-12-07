@@ -46,9 +46,11 @@ print(f"resuming after {done} written; MemAvailable {mem_available_gib():.1f} Gi
 # KV pool: ~1 MiB per token (12 cache groups, 2 MiB pages); batch x (prompt + answer) tokens in
 # flight, plus slack. The first run capped the engine at 26 GiB total = 2.8 GiB KV = 1456 blocks,
 # which throttled 64 sequences x 2k tokens to a few at a time (6.4 s per conversation).
-kv_gib = args.kv_gib or min(40.0, max(8.0, args.batch * (args.max_prompt + args.max_tokens) * 1.1 / 1024))
+kv_gib = args.kv_gib or min(24.0, max(8.0, args.batch * (args.max_prompt + args.max_tokens) * 1.1 / 1024))
+import torch
 llm = LLM(model="../Inkling-2-Mini-Uncensored-V1", trust_remote_code=True, max_model_len=args.max_prompt + args.max_tokens + 16,
-          kv_cache_memory_bytes=int(kv_gib * 2**30), max_num_seqs=args.batch, attention_backend="TRITON_ATTN",
+          kv_cache_memory_bytes=int(kv_gib * 2**30), gpu_memory_utilization=min(0.6, (24 + kv_gib) / (torch.cuda.get_device_properties(0).total_memory / 2**30)),
+          max_num_seqs=args.batch, attention_backend="TRITON_ATTN",
           limit_mm_per_prompt={"image": 0, "video": 0}, skip_mm_profiling=True)
 print(f"KV pool {kv_gib:.1f} GiB", flush=True)
 tok = llm.get_tokenizer()
