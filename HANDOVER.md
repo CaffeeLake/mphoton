@@ -195,6 +195,37 @@ predicted from the converter prefix alone, and C_1=8 makes that 1/8 of all token
 Final numbers after the decay (~00:35) decide; if it stays behind, the next lever is the
 *quality of the prefix* (mid-layer X^(0), chat/distilled data), not the chunk size.
 
+### 3e. Bug found 12-08 07:40: vLLM mixed prompts never carried the chunk tokens
+
+Every mixed request (converter rows as `prompt_embeds` + known chunk tokens as ids) used the key
+`is_token_ids`; vLLM's schema is **`prompt_is_token_ids`**. The wrong key was silently dropped,
+so the zero rows I padded `prompt_embeds` with overwrote the token embeddings: the LLM saw the
+prefix followed by zero vectors. Consequences, now voided:
+- `bench.py` PF rows (prompt 2048 -> the last open chunk's known tokens were blanked; the DE rows
+  and the vanilla rows are unaffected, as are RecGen/HierGen throughput comparisons);
+- the first longeval run of the adapters (ctxloss loss ~11 = uniform, RULER 0.00 everywhere),
+  caches moved to `bench_cache/_invalid/`;
+- `PhotonEngine` on prompts whose length is not a multiple of C_1 (the first chunk after the
+  prompt): the smoke test "engine == lockstep" compared two paths with the same bug.
+Not affected: anything through the HF backbone (training, `eval.py` PPL/needle), and generation
+of chunks that start empty. Fixed in commit "Fix vLLM mixed-prompt mask key"; regression test
+checks the schema key and greps the call sites. After the fix the vLLM scorer gives loss 3.62
+on a val_en slice where the HF path gives PPL 35.4 (loss 3.57) - consistent.
+
+### 3f. ink8x4 final (step 2600)
+
+PPL 42.8 / 26.5 / 101.1 (val_en / val_ja / wikitext) vs ink16x4 35.5 / 22.2 / 72.0 on the same
+batches; needle 0/3. Halving the chunk (and doubling the prefix) is worse at equal LLM budget;
+see 3d for the reading. ink16x4 stays the base config.
+
+### 3g. Self-distillation run 12-08 00:53-06:17 (killed)
+
+6.4 s per kept conversation instead of the estimated ~1.5: the engine's KV pool was 2.8 GiB
+(my `gpu_memory_utilization` cap of 26 GiB total minus 20 GiB weights), so 64 x 2k-token
+sequences could not be in flight. 2,985 en conversations (2,984 with a thinking block, median
+2.0k chars) are in `data/cache/distill_en.jsonl` and usable. `distill_chat.py` now sizes the KV
+pool explicitly (`--kv-gib`, default batch x (prompt+answer) MiB, capped 24 GiB).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
@@ -209,13 +240,15 @@ smaller with 16-token blocks).
 | regime (prompt/new) | mode | tok/s (batch) | KV GiB/sample | TPM Ktok/s/GiB | hierarchy prefill |
 |---|---|---|---|---|---|
 | PF 2048/128 | vanilla | 56.4 | 0.256 | 0.22 | - |
-| PF 2048/128 | RecGen | 133.5 | 0.0357 | 3.74 | 25 ms |
-| PF 2048/128 | HierGen | 134.4 | 0.0378 | 3.55 | 25 ms |
+| PF 2048/128 | RecGen | 133.5 (*) | 0.0357 | 3.74 | 25 ms |
+| PF 2048/128 | HierGen | 134.4 (*) | 0.0378 | 3.55 | 25 ms |
 | DE 128/2048 | vanilla | 131.9 | 0.256 | 0.52 | - |
 | DE 128/2048 | RecGen | 164.9 | 0.0357 | 4.61 | 10 ms |
 | DE 128/2048 | HierGen | 167.6 | 0.0378 | 4.43 | 6 ms |
 
-tok/s counts generated tokens over wall time including prefill. PF: 2.4x
+(*) measured with the mixed-prompt bug of 3e; the first chunk after the prompt was decoded
+without its known tokens. Timing is unaffected in principle (same request shapes) but re-run
+before quoting. tok/s counts generated tokens over wall time including prefill. PF: 2.4x
 throughput, 7.2x less KV, 17x TPM (the 2048-token LLM prefill is replaced by a
 25 ms hierarchy prefill; the LLM only ever sees 20-token windows). DE: 1.25x -
 the DE run is 128 sequential vLLM requests of 16 decode steps each, so engine
