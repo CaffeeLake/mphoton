@@ -87,12 +87,13 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 
 ## 4b-2. Run `ink16x4_r16_chat` (user decision 12-08: (1)+(3))
 
-- [~] C=(16,4), **R=(16,4)**, chat mix 75%: synthetic retrieval tasks (RULER-style, training
+- [~] C=(16,4), **R=(16,4)**, **chat data only** (user: the base is a chat model; plain web text
+  is off-distribution for the token decoder): synthetic retrieval tasks (RULER-style, training
   filler, seeds disjoint from eval; en 6k + ja 3k records), self-distilled 3k, reasoning SFT
-  (smoltalk2 think en/sys/multi, Tengentoppa ja), ultrachat/magpie; 25% plain text. batch 8,
-  window_fraction 1/32 (64 windows x 32 tokens = same LLM tokens/step), 3000 steps. Started
-  12-08 09:15, 7.5 s/step (faster: masked records contribute few eligible windows), ETA ~15:30.
-  Judge by longeval delta / RULER, not PPL (the chat mix changes the PPL baseline).
+  (smoltalk2 think en/sys/multi, Tengentoppa ja), ultrachat/magpie. batch 8, window_fraction 1/32
+  (64 windows x 32 tokens), 3000 steps. Restarted 12-08 13:05 with 0% text, 7.7 s/step, ETA
+  ~19:25; `scripts/after_train.sh` then exports and runs longeval + eval automatically.
+  Judge by longeval delta / RULER and chat-val loss, not text PPL.
 
 ## 4c. Long-context evaluation (user request 12-07)
 
