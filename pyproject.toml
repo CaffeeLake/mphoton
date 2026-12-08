@@ -56,11 +56,23 @@ prerelease = "allow"
 # exact versions live in uv.lock.
 override-dependencies = ["transformers>=5.26", "torch>=2.14.1", "numpy>=2.5"]
 
+# Only needed while vLLM's released versions lack the Inkling2Loop model; drop with the URL source
+# below once a PyPI release has it.
+[[tool.uv.index]]
+name = "vllm-nightly"
+url = "https://wheels.vllm.ai/nightly"
+explicit = true
+
 [tool.uv.sources]
-# vLLM comes from a per-commit wheel URL rather than a version: the nightly index
-# (https://wheels.vllm.ai/nightly) lists only the newest build, so a version spec could never be
-# re-resolved later, while the per-commit files stay downloadable. The URL is the "index entry";
-# to upgrade, replace the commit hash (and run `uv lock`).
+# vLLM, three ways (exactly one active):
+#   1. per-commit nightly wheel URL (current). The nightly index lists only its newest build, so
+#      a version spec cannot be re-resolved later; the per-commit files stay downloadable. To
+#      upgrade, replace the commit hash and run `uv lock`.
+#   2. newest nightly: `vllm = { index = "vllm-nightly" }` - no re-resolvable lock (the entry
+#      disappears from the index with the next nightly), use only if "latest" is acceptable.
+#   3. PyPI release, once one ships inkling2_loop: delete the vllm source entirely (and the index above).
+# vllm = { index = "vllm-nightly" }          # 2.
+# (no entry)                                 # 3.
 vllm = [
     { url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
     { url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
