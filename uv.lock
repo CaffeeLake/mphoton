@@ -15,9 +15,9 @@ prerelease-mode = "allow"
 
 [manifest]
 overrides = [
-    { name = "numpy", specifier = "==2.5.5" },
-    { name = "torch", specifier = "==2.14.1" },
-    { name = "transformers", specifier = "==5.26.0" },
+    { name = "numpy", specifier = ">=2.5" },
+    { name = "torch", specifier = ">=2.14.1" },
+    { name = "transformers", specifier = ">=5.26" },
 ]
 
 [[package]]
@@ -1191,9 +1191,9 @@ requires-dist = [
     { name = "openai" },
     { name = "psutil" },
     { name = "safetensors" },
-    { name = "torch", specifier = "==2.14.1" },
+    { name = "torch" },
     { name = "tqdm" },
-    { name = "transformers", extras = ["torch"], specifier = "==5.26.0" },
+    { name = "transformers", extras = ["torch"], specifier = ">=5.26" },
     { name = "triton" },
     { name = "uvicorn", marker = "extra == 'serve'" },
     { name = "vllm", marker = "platform_machine == 'aarch64' and extra == 'serve'", url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_aarch64.whl" },

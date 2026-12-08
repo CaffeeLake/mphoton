@@ -12,8 +12,11 @@
   `.venv/bin/vllm download-kernels` (flashinfer JIT caches / cubins come from there, not
   from uv, and are intentionally absent from the lock). Adding a package: edit
   `pyproject.toml`, then `uv lock` (`uv pip install` alone leaves the lock stale).
-  vLLM is pinned to a per-commit nightly wheel URL; its `transformers<5.26` / `torch==2.14.0`
-  bounds are overridden in `[tool.uv]` (same recipe as `../transformers/requirements.txt`).
+  `pyproject.toml` carries loose specs only (versions are the lock's job; `uv lock --upgrade` to
+  move them). Exception: vLLM is given as a per-commit nightly wheel URL in `[tool.uv.sources]`,
+  because the nightly index lists only its newest build, so the URL is the only re-resolvable
+  reference; its `transformers<5.26` / `torch==2.14.0` / `numpy<2.5` bounds are replaced by lower
+  bounds in `override-dependencies`.
 - torch 2.14.1+cu130, transformers 5.26.0 (has `inkling2_loop`), accelerate,
   safetensors, datasets, pytest.
 - GPU: one NVIDIA GB10 (unified memory, ~121 GiB total). Another process (an

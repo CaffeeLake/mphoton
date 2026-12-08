@@ -5,9 +5,10 @@ description = "mPHOTON (PHOTON-modoki): verification-only re-implementation of P
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.13,<3.14"
+# Versions are pinned by uv.lock, not here; `uv lock --upgrade` moves them deliberately.
 dependencies = [
-    "torch==2.14.1",
-    "transformers[torch]==5.26.0",
+    "torch",
+    "transformers[torch]>=5.26",      # first release with the inkling2_loop model
     "accelerate",
     "safetensors",
     "datasets",
@@ -50,13 +51,16 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'", "sys_platform == 'linux' and platform_machine == 'x86_64'"]
 prerelease = "allow"
-# The pinned vLLM nightly declares transformers<5.26.0 and torch==2.14.0; transformers 5.26.0
-# (first release with `inkling2_loop`) and torch 2.14.1 are what tests pass on, so the bounds are
-# overridden. numba (via vllm) wants numpy<2.5; the venv runs 2.5.5 without issue.
-override-dependencies = ["transformers==5.26.0", "torch==2.14.1", "numpy==2.5.5"]
+# The vLLM nightly declares transformers<5.26.0, torch==2.14.0 and (via numba) numpy<2.5; the
+# venv runs newer ones without issue, so those upper bounds are replaced by lower bounds. The
+# exact versions live in uv.lock.
+override-dependencies = ["transformers>=5.26", "torch>=2.14.1", "numpy>=2.5"]
 
 [tool.uv.sources]
-# The nightly index only lists the newest build; this is the exact one used here (commit 66fd3b409).
+# vLLM comes from a per-commit wheel URL rather than a version: the nightly index
+# (https://wheels.vllm.ai/nightly) lists only the newest build, so a version spec could never be
+# re-resolved later, while the per-commit files stay downloadable. The URL is the "index entry";
+# to upgrade, replace the commit hash (and run `uv lock`).
 vllm = [
     { url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
     { url = "https://wheels.vllm.ai/66fd3b409bb3795eb98251b1432d2a1252cf0e87/vllm-0.35.0rc1.dev351%2Bg66fd3b409-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
