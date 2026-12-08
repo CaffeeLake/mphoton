@@ -71,8 +71,13 @@ KEY_WORDS_JA = ["海", "灯台", "草原", "羅針盤", "ヴァイオリン", "�
                 "石英", "鞍", "アザミ", "柳", "標識", "鷹", "大理石", "蜜", "小石", "鴉"]
 
 
+FILLER_OVERRIDE: dict[str, list] = {}       # lang -> list of arrays; set for training-data generation
+
+
 @lru_cache(maxsize=4)
 def _filler(lang: str) -> list[np.ndarray]:
+    if lang in FILLER_OVERRIDE:
+        return FILLER_OVERRIDE[lang]
     return load_long_docs("long_en" if lang == "en" else "long_ja")
 
 
@@ -94,6 +99,11 @@ def _haystack(tok, rng: random.Random, lang: str, n_tokens: int, inserts: list[s
     parts = text.split(sep)
     if len(parts) < len(inserts) + 2:
         parts = [text[i:i + 200] for i in range(0, len(text), 200)]
+    while len(parts) < len(inserts) + 2:            # very short filler (small budgets): split finer
+        parts = [p[i:i + 50] for p in parts for i in range(0, max(1, len(p)), 50)]
+        if len(parts) >= len(inserts) + 2 or all(len(p) <= 50 for p in parts):
+            break
+    parts += [""] * max(0, len(inserts) + 2 - len(parts))
     positions = sorted(rng.sample(range(1, len(parts)), len(inserts)))
     for pos, ins in zip(reversed(positions), reversed(inserts)):
         parts.insert(pos, ins)
@@ -117,9 +127,9 @@ def _fit(tok, rng, lang, length, build):
         text, answers = build(max(256, budget))
         ids = chat_prompt(tok, text)
         if len(ids) <= length and len(ids) >= 0.9 * length:
-            return ids, answers
+            return ids, answers, text
         budget += int((length - 48 - len(ids)) * 0.9)
-    return ids[:length], answers
+    return ids[:length], answers, text
 
 
 def make_samples(task: str, length: int, n: int, tok, lang: str = "en", seed: int = 0) -> list[dict]:
@@ -190,9 +200,9 @@ def make_samples(task: str, length: int, n: int, tok, lang: str = "en", seed: in
                 return T["fwe_intro"] + " ....".join(seq) + "\n\n" + T["fwe_q"], top
         else:
             raise ValueError(task)
-        ids, answers = _fit(tok, rng, lang, length, build)
+        ids, answers, text = _fit(tok, rng, lang, length, build)
         out.append({"id": f"{task}/{lang}/{length}/{seed}/{i}", "task": task, "lang": lang, "length": length,
-                    "prompt_ids": ids, "answers": answers, "tokens": len(ids)})
+                    "prompt_ids": ids, "answers": answers, "tokens": len(ids), "user_text": text})
     return out
 
 

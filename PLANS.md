@@ -85,6 +85,15 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [ ] Train the recursive loss at level 1 in the LLM's own space (requires the
   LLM final hidden state as target; skipped so far).
 
+## 4b-2. Run `ink16x4_r16_chat` (user decision 12-08: (1)+(3))
+
+- [~] C=(16,4), **R=(16,4)**, chat mix 75%: synthetic retrieval tasks (RULER-style, training
+  filler, seeds disjoint from eval; en 6k + ja 3k records), self-distilled 3k, reasoning SFT
+  (smoltalk2 think en/sys/multi, Tengentoppa ja), ultrachat/magpie; 25% plain text. batch 8,
+  window_fraction 1/32 (64 windows x 32 tokens = same LLM tokens/step), 3000 steps. Started
+  12-08 09:15, 7.5 s/step (faster: masked records contribute few eligible windows), ETA ~15:30.
+  Judge by longeval delta / RULER, not PPL (the chat mix changes the PPL baseline).
+
 ## 4c. Long-context evaluation (user request 12-07)
 
 - [x] `longeval.py` + `photon/ruler.py`: ctxloss (position bins + ablation delta), RULER subset,
