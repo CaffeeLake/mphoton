@@ -225,6 +225,18 @@ class PhotonScorer:
         return lp
 
     def generate(self, prompts: list[list[int]], max_new: int) -> list[list[int]]:
+        if self.engine is None:                       # HF backbone: lockstep greedy, one prompt at a time
+            torch = self.torch
+            eos = self.model.backbone.text.config.eos_token_id if hasattr(self.model.backbone, "text") else None
+            outs = []
+            for p in prompts:
+                x = torch.tensor(p, device="cuda")[None]
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    o = self.model.generate(x, max_new, mode="rec", chunked=False, eos_id=eos)[0].tolist()
+                if eos is not None and eos in o:
+                    o = o[: o.index(eos)]
+                outs.append(o)
+            return outs
         from photon.engine import GenParams
         seqs = self.engine.generate(prompts, GenParams(max_tokens=max_new))
         outs = [s.generated for s in seqs]
