@@ -66,6 +66,10 @@ class PhotonConfig:
     encoder_layers: int = 0            # Inkling backbone: X^(0) = hidden after this many pre-loop LLM layers (0 = embedding)
     lora_rank: int = 0                 # Inkling backbone: LoRA rank on the LLM attention projections (0 = frozen)
     lora_alpha: float = 0.0
+    # curriculum stage 1 (mPHOTON addition): the level-1 prefix is the *raw decoder embedding of the
+    # previous chunk* (requires R_1 == C_1); the hierarchy is bypassed and only the LoRA learns to read
+    # chunk content from the prefix position. Stage 2 switches back to the converter output.
+    raw_prefix: bool = False
 
     # ------------------------------------------------------------------ helpers
     @property

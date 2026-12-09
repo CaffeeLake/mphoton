@@ -186,3 +186,20 @@ def test_memory_loss():
     o3 = m3(ids); assert o3.mem_per_lag == {} and torch.allclose(o3.loss, o3.token_loss + cfg.alpha * o3.rec_loss)
     # heads do not touch generation
     state, lg = model.prefill(ids[:, :5], "rec"); assert lg.shape == (2, cfg.vocab_size)
+
+
+def test_raw_prefix_stage1():
+    """Stage 1: logits depend on the previous chunk's tokens, not on anything older; hierarchy unused."""
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    cfg.prefix_lens[0] = cfg.chunk_sizes[0]; cfg.raw_prefix = True
+    model = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).eval()
+    C1 = cfg.chunk_sizes[0]; T = cfg.meta_context * 2
+    ids = torch.randint(0, cfg.vocab_size, (1, T))
+    out = model(ids, return_logits=True)
+    assert out.rec_per_level == {} and torch.isfinite(out.loss)
+    base = out.logits[0]
+    ids2 = ids.clone(); ids2[0, 0] = (ids2[0, 0] + 1) % cfg.vocab_size       # chunk 0 token
+    lg = model(ids2, return_logits=True).logits[0]
+    assert not torch.allclose(base[C1:2 * C1], lg[C1:2 * C1], atol=1e-6)      # chunk 1 sees chunk 0 (prefix)
+    assert torch.allclose(base[2 * C1:], lg[2 * C1:], atol=1e-6)              # chunk 2+ do not

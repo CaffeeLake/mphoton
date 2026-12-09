@@ -62,6 +62,7 @@ def build(args):
         cfg = make_config(args, backbone.dim, backbone.enc_dim, backbone.vocab_size)
         cfg.encoder_layers = args.encoder_layers
         cfg.lora_rank, cfg.lora_alpha = args.lora_rank, (args.lora_alpha or args.lora_rank)
+        cfg.raw_prefix = args.raw_prefix
     model = PhotonModel(cfg, backbone)
     return cfg, model
 
@@ -111,6 +112,8 @@ def main():
     ap.add_argument("--lora-rank", type=int, default=0, help="LoRA on the LLM's attention projections (0 = frozen)")
     ap.add_argument("--lora-alpha", type=float, default=None)
     ap.add_argument("--lora-lr", type=float, default=None, help="learning rate for LoRA params (default: --lr)")
+    ap.add_argument("--raw-prefix", action="store_true", help="curriculum stage 1: prefix = previous chunk embeddings, LoRA only")
+    ap.add_argument("--init-from", default=None, help="checkpoint (.pt) whose hierarchy/LoRA weights initialise this run")
     ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)
@@ -148,6 +151,15 @@ def main():
                 p.data = p.data.to(device)
     cfg.save(out / "config.json")
     (out / "args.json").write_text(json.dumps(vars(args), indent=2))
+    if args.init_from:
+        st = torch.load(args.init_from, map_location="cpu", weights_only=False)["model"]
+        lora = st.pop("__lora__", None)
+        print("init from", args.init_from, model.load_state_dict(st, strict=False).unexpected_keys[:3],
+              "lora:", model.backbone.load_lora(lora) if lora is not None else 0, flush=True)
+    if args.raw_prefix:
+        for n, p in model.named_parameters():
+            if not n.startswith("backbone."):
+                p.requires_grad_(False)          # hierarchy frozen in stage 1
     params = [p for n, p in model.named_parameters() if p.requires_grad]
     n_params = sum(p.numel() for p in params)
     print(f"trainable params: {n_params/1e6:.1f}M  meta-context {cfg.meta_context}  MemAvailable {mem_available_gib():.1f} GiB", flush=True)

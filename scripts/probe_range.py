@@ -39,7 +39,7 @@ def per_token_loss(x):
     lg = out.logits
     return F.cross_entropy(lg.reshape(-1, lg.shape[-1]).float(), x.reshape(-1), reduction="none").view(x.shape), out
 
-res = {"run": args.run, "step": step, "time": time.strftime("%m-%d %H:%M")}
+res = {"run": args.run, "step": step, "time": time.strftime("%m-%d %H:%M"), "raw_prefix": bool(getattr(cfg, "raw_prefix", False))}
 prog = Progress(3, label="probe")
 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
     # 1. effective range on val_en (plain text) and valchat_en (last 64 tokens of each record)
