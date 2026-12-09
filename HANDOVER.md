@@ -329,6 +329,27 @@ those modules (`wq_du/wk_dv/wv_dv/wo_ud/...`, `vllm/models/inkling2/nvidia/lora.
 NVFP4 base kept packed (expert LoRA would need BF16 experts, so attention only), so the result
 stays servable. B resumed to 3000 for the record (ETA ~21:00).
 
+## 3k. Run D `ink16x4_r16_lora` (LoRA r=32 on wq/wk/wv/wo + memory loss; 12-09 22:30 -> ~06:00)
+
+Plumbing verified before the run: HF LoRA vs vLLM LoRA (PEFT dir, `LoRARequest`) agree on
+next-token log-probs to 0.39 nats max with a deliberately large random adapter whose effect is
+2.6-2.8 nats (base path agrees to 0.13), so the export format and module names are right and
+the NVFP4 base stays packed. Training cost: 7.7 -> 9.0 s/step (LoRA backward through 48 layer
+executions), peak 25.7 GiB.
+
+Probe at step 600 (training paused 8 min, resumed): range val_en 3.667 / 3.651 / 3.651
+(K=128/512/2048), delta +0.001, mem cos-dist 0.48-0.54. LoRA weights are moving (B norms 1.2-2.1
+per module from 0) and chat-val loss tracks the mem-only run within 0.01, i.e. **so far the LoRA
+has not changed what the LLM does with the prefix**. Final probe/eval at step 3000 decides.
+
+Sobering number from `diag_prefix.py` on the r16_chat model: teacher-forced loss on the
+*training* retrieval answers (7-digit numbers etc.) is 3.31 nats/token - the model does not
+solve its own NIAH training records (random digits would be 2.3). The bottleneck for exact
+content is the lossy path chunker(16 tok -> 1024) -> F1 -> chunker2 -> F2 -> G2 -> converter;
+the memory heads reach cosine 0.5-0.7 to the chunk summary, far from the ~23 bits a number
+needs. The paper trains everything from scratch on 134B tokens and reports PPL, not retrieval;
+mPHOTON has seen ~25M tokens per run on a frozen decoder.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
