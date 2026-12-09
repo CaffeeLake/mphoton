@@ -46,6 +46,8 @@ def _conv_messages(column):
             if role not in ("system", "user", "assistant") or not isinstance(content, str):
                 continue
             msg = {"role": role, **(_split_think(content) if role == "assistant" else {"content": content})}
+            if role == "assistant" and isinstance(m.get("reasoning_content"), str) and m["reasoning_content"]:
+                msg["reasoning_content"] = m["reasoning_content"]      # explicit field (distilled JSONL) wins
             out.append(msg)
         return out
     return conv

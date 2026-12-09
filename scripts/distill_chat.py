@@ -65,33 +65,60 @@ def first_user(ex):
 prog = Progress(args.n, label="distill", start_done=done)
 out = open(args.out, "a")
 written = done
-while written < args.n:
-    prompts = []
-    while len(prompts) < args.batch:
-        try:
-            ex = next(ds)
-        except StopIteration:
-            break
+
+# Continuous submission: `llm.generate` on a batch waits for its longest answer while the other
+# sequences have finished, so the engine ran at ~25% occupancy (330 tok/s vs 1400 at full load).
+# Instead feed the engine directly and top it up every step.
+eng = llm.llm_engine
+pending: dict[str, tuple[str, list[int]]] = {}
+rid = 0
+exhausted = False
+n_gen = n_trunc = 0
+t_last = time.time()
+
+def next_prompt():
+    while True:
+        ex = next(ds)                     # StopIteration ends the run
         u = first_user(ex)
         if u is None:
             continue
         ids = tok.apply_chat_template([{"role": "user", "content": u}], add_generation_prompt=True, tokenize=True,
                                       return_dict=True, reasoning_effort=args.effort)["input_ids"]
         if len(ids) <= args.max_prompt:
-            prompts.append((u, list(ids)))
-    if not prompts:
+            return u, list(ids)
+
+while written < args.n and (pending or not exhausted):
+    while not exhausted and len(pending) < args.batch and written + len(pending) < args.n:
+        try:
+            u, ids = next_prompt()
+        except StopIteration:
+            exhausted = True; break
+        rid += 1; key = f"d{rid}"
+        eng.add_request(key, {"prompt_token_ids": ids}, sp)
+        pending[key] = (u, ids)
+    if not pending:
         break
-    outs = llm.generate([{"prompt_token_ids": ids} for _, ids in prompts], sp, use_tqdm=False)
-    for (u, ids), o in zip(prompts, outs):
-        p = Parser(tok, ids); ev = p.feed(list(o.outputs[0].token_ids)) + p.finish()
+    for o in eng.step():
+        if not o.finished:
+            continue
+        u, ids = pending.pop(o.request_id)
+        comp = o.outputs[0]
+        n_gen += len(comp.token_ids)
+        if comp.finish_reason != "stop":
+            n_trunc += 1; continue                       # truncated turns would teach truncation
+        p = Parser(tok, ids); ev = p.feed(list(comp.token_ids)) + p.finish()
         reasoning = "".join(d for k, d in ev if k == "reasoning"); text = "".join(d for k, d in ev if k == "text")
-        if not text.strip() or o.outputs[0].finish_reason != "stop":
-            continue                                             # truncated turns would teach truncation
+        if not text.strip():
+            continue
         msg = {"role": "assistant", "content": text}
         if reasoning:
             msg["reasoning_content"] = reasoning
         out.write(json.dumps({"messages": [{"role": "user", "content": u}, msg], "reasoning_effort": args.effort},
                              ensure_ascii=False) + "\n")
         written += 1
-    out.flush(); prog.update(written); print(prog.line(), flush=True)
-print("done", written)
+        if written % 50 == 0:
+            out.flush(); prog.update(written); dt = time.time() - t_last; t_last = time.time()
+            print(prog.line(), f"| live {len(pending)} | {n_gen/dt:.0f} gen tok/s | truncated so far {n_trunc}", flush=True)
+            n_gen = 0
+out.flush()
+print("done", written, "truncated", n_trunc)

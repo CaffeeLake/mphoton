@@ -94,6 +94,10 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   (64 windows x 32 tokens), 3000 steps. Restarted 12-08 13:05 with 0% text, 7.7 s/step, ETA
   ~19:25; `scripts/after_train.sh` then exports and runs longeval + eval automatically.
   Judge by longeval delta / RULER and chat-val loss, not text PPL.
+  **Result (HANDOVER 3i): no change in delta / RULER; prefix carries the previous chunk only.**
+- [x] Self-distillation complete: 10k en + 5k ja with thinking blocks (continuous-submission engine loop).
+- [ ] Next run: `--encoder-layers 6` (mid-layer X^(0)), R=(16,4), chat-only data incl. the full
+  distilled sets. HF-only adapter (eval via eval.py / `--photon-backend hf`).
 
 ## 4c. Long-context evaluation (user request 12-07)
 

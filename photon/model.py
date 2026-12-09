@@ -209,7 +209,7 @@ class PhotonModel(nn.Module):
         emb_dec = self.backbone.decoder_embed(input_ids)
         windows = self.token_windows(cond1, emb_dec)                        # (B*M1, R1+C1, dim)
         R1, C1 = self.R(1), self.C(1)
-        targets = input_ids.view(-1, C1)                                    # (B*M1, C1)
+        targets = input_ids.reshape(-1, C1)                                 # (B*M1, C1)
         mask = None if loss_mask is None else loss_mask.to(torch.bool).view(-1, C1)
         if window_fraction < 1.0:
             assert not return_logits

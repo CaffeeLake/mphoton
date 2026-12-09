@@ -61,3 +61,14 @@ def test_chat_dataset_offline(tmp_cache):
     assert kinds.count("c") == 2 and kinds.count("t") == 2
     b_ids, b_mask = data.collate_masked([mixed[i] for i in range(4)])
     assert b_ids.shape == (4, seq) and b_mask.dtype == torch.bool
+
+
+def test_conv_messages_keeps_explicit_reasoning():
+    conv = data._conv_messages("messages")
+    ex = {"messages": [{"role": "user", "content": "q"},
+                       {"role": "assistant", "content": "a", "reasoning_content": "r"},
+                       {"role": "user", "content": "q2"},
+                       {"role": "assistant", "content": "<think>\nt\n</think>\n\nb"}]}
+    out = conv(ex)
+    assert out[1] == {"role": "assistant", "content": "a", "reasoning_content": "r"}
+    assert out[3] == {"role": "assistant", "content": "b", "reasoning_content": "t"}

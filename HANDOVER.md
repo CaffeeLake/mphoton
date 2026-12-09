@@ -257,6 +257,52 @@ R_1 (16 prefix rows = one full extra chunk of "soft tokens"), (2) mid-layer X^(0
 (`--encoder-layers 6`), (3) chat/distilled data so the targets *require* the context (NIAH-like
 retrieval appears in SFT data; web text rarely needs >1k tokens back).
 
+## 3i. Run `ink16x4_r16_chat` (R_1=16, chat-only data; 12-08 13:05-21:10, 3000 steps)
+
+Chat-val token loss fell steadily (valchat_en 3.14 -> 2.74, valthink_en 2.78 -> 2.28,
+valthink_ja 2.71 -> 2.08 from step 200 to 3000), text PPL 65 / 44 (not comparable: no text
+in training). **Long-context result unchanged**: ctxloss delta -0.003 / -0.001 (en 4k/8k),
+0.000 / -0.007 (ja); RULER 0.00 on every task; needle 0/3. Neither 4x prefix bandwidth nor
+data that *requires* retrieval (6k en + 3k ja synthetic NIAH/vt/cwe/fwe records, 75% of the
+mix was chat) made the hierarchy hand anything from beyond the local window to the LLM.
+
+Diagnosis (`scripts/diag_prefix.py`, HF backbone, exact, 8 x 2048 tokens): token loss with the
+level-1 prefix conditioned on (a) the true latent, (b) the start latent, (c) latents shuffled
+within the same document, (d) latents of another document:
+
+| corpus | true | start (no ctx) | shuffled in doc | other doc | ctx value | position value |
+|---|---|---|---|---|---|---|
+| valchat_en | 2.73 | 3.70 | 3.28 | 3.57 | 0.97 | 0.54 |
+| retrieval_en (answers only) | 3.31 | 5.82 | 4.54 | 4.15 | 2.51 | 1.24 |
+| val_en | 3.92 | 4.59 | 4.29 | 4.35 | 0.67 | 0.38 |
+
+So the prefix *is* used (0.7-2.5 nats), and roughly half of its value is position-specific
+(shuffled > other-doc on chat: the right chunk's latent matters, not just the document). Per
+position inside the chunk the gain is concentrated on the first 2-3 tokens (12.1 -> 5.3 at
+position 0 on chat). But the **effective range** test (loss on the last 48 tokens of 2048-token
+texts when the hierarchy sees only the last K tokens) is flat: K=128..2048 gives 3.50 / 3.51 /
+3.51 / 3.51 / 3.50 (r16-chat, val_en) and 3.00 / 3.00 / 2.99 / 2.99 / 2.99 (ink16x4). The
+latent conditioning chunk s carries information from chunk s-1 (the previous 16-64 tokens) and
+nothing older. F^(1)/F^(2) are causal transformers over 128 / 32 positions with full attention,
+so the capacity exists; the gradient that would teach them to look back arrives only through
+the 16-row prefix of a frozen 2304-d LLM and apparently prefers the local shortcut.
+
+Where this leaves the plan: chunk size (3f) and prefix width / data (3i) are ruled out as the
+lever. Next candidates: (A) mid-layer X^(0) so the encoder sees contextualised states instead
+of embeddings (`--encoder-layers 6`, HF only); (B) an auxiliary loss that forces the top-level
+stream to predict far content (e.g. next-chunk-latent prediction, or the recursive loss at
+level 1 against LLM hidden states); (C) initialising F^(1) from the LLM's own lower layers.
+(A) is implemented and is the next run.
+
+Self-distillation finished 12-09 10:51: 10,000 en + 5,000 ja conversations (thinking block in
+99.98%), after the engine loop was rewritten to continuous submission (`eng.add_request` /
+`eng.step`, 128 live, KV 64 GiB): 470-565 gen tok/s vs 320-370 with batched `llm.generate`
+(waits for the longest answer of each batch). vLLM alone reaches 1443 tok/s at 96 short
+sequences; the gap is KV capacity (avg ~1.3k tokens/seq x 128 > 69k-token pool).
+Bug found while packing: `_conv_messages` dropped an explicit `reasoning_content` field, so the
+`distill_en` records used by the r16 run had **no thinking blocks** (fixed, test added,
+corpora rebuilt: distill_en 7.4M tokens / 5.3M assistant, distill_ja 4.2M / 3.8M).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
