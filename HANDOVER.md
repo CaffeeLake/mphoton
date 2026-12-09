@@ -303,6 +303,32 @@ Bug found while packing: `_conv_messages` dropped an explicit `reasoning_content
 `distill_en` records used by the r16 run had **no thinking blocks** (fixed, test added,
 corpora rebuilt: distill_en 7.4M tokens / 5.3M assistant, distill_ja 4.2M / 3.8M).
 
+## 3j. Short A/B 12-09 (user: compare on few steps before committing GPU time)
+
+A = `ink16x4_r16_enc6` (mid-layer X^(0)) stopped at step 200 (checkpoint kept, resumable);
+B = `ink16x4_r16_mem` (memory loss, lags 2..32, beta 0.3) probed at step 1800; reference
+`ink16x4_r16_chat` @3000. `scripts/probe_range.py` (HF, exact, 8 docs):
+
+| run | step | effective range val_en, loss of last 64 tok with K=128 / 512 / 2048 ctx | long_en 4096 delta | mem cos-dist lag 2 / 8 / 32 |
+|---|---|---|---|---|
+| r16_chat | 3000 | 3.550 / 3.533 / 3.538 | +0.001 | - |
+| A enc6 | 200 | 3.668 / 3.665 / 3.659 | +0.009 | - |
+| B mem | 1800 | 3.568 / 3.554 / 3.564 | -0.002 | 0.31 / 0.40 / 0.42 |
+
+B's heads *do* reconstruct chunks up to 512 tokens back from the level-1 latent (held-out
+cosine distance 0.3-0.4 vs 1.0 at init), i.e. **the far content is now present in the vector the
+converter sees** - and the token decoder still ignores it: range flat, delta zero. A at 200 steps
+is indistinguishable from noise (+0.009; the run is at 7% of its schedule). Conclusion: the
+bottleneck has moved from "the hierarchy does not carry far context" (3i) to "**a frozen LLM does
+not read it from 16 soft-prefix rows**". Prefix/soft-prompt tuning is known to steer style and
+task, not to inject arbitrary content into a frozen model; the paper trains the token decoder.
+
+Next lever (proposed): let the token decoder learn the readout with **LoRA on its attention
+projections**, trained jointly with the hierarchy. vLLM's Inkling2 supports LoRA on exactly
+those modules (`wq_du/wk_dv/wv_dv/wo_ud/...`, `vllm/models/inkling2/nvidia/lora.py`) with the
+NVFP4 base kept packed (expert LoRA would need BF16 experts, so attention only), so the result
+stays servable. B resumed to 3000 for the record (ETA ~21:00).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
