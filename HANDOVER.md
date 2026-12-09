@@ -350,6 +350,39 @@ the memory heads reach cosine 0.5-0.7 to the chunk summary, far from the ~23 bit
 needs. The paper trains everything from scratch on 134B tokens and reports PPL, not retrieval;
 mPHOTON has seen ~25M tokens per run on a frozen decoder.
 
+### 3k (final). D at step 3000
+
+| | r16_chat | mem (B) | **lora+mem (D)** |
+|---|---|---|---|
+| valchat_en / valthink_en loss | 2.736 / 2.278 | 2.765 / 2.344 | **2.727 / 2.257** |
+| val_en PPL (eval.py) | 65.2 | - | 65.1 |
+| range val_en K=128 / 2048 | 3.550 / 3.538 | 3.568 / 3.564 | 3.573 / 3.575 |
+| long_en delta 4k / 8k | -0.003 / -0.001 | -0.002 / - | -0.002 / +0.006 |
+| RULER en ALL 4k / 8k | 0.00 / 0.00 | - | 0.00 / 0.00 |
+| needle | 0/3 | - | 0/3 |
+| mem cos-dist lag 2 / 32 | - | 0.31 / 0.42 | 0.27 / 0.40 |
+
+LoRA on the attention projections improved the chat-val loss by 0.01-0.09 over the mem-only run
+(the readout got slightly better at *using the previous chunk*) and changed nothing about far
+context: range flat, delta ~0, RULER 0, needle 0. Four levers are now ruled out at this budget:
+chunk size (3f), prefix width + retrieval data (3i), memory loss (3j), decoder LoRA (3k);
+mid-layer input (A) is untested beyond 200 steps.
+
+## 3l. Where this leaves the verification
+
+What is confirmed: the mechanics of the paper (hierarchical prefill, chunk-parallel local
+decoding, HierGen == RecGen under consistency, KV footprint independent of context, the
+throughput/TPM gains at long prompts) and a servable deployment of it on a quantised LLM.
+What is not reproduced: a converted frozen LLM that *uses* context beyond the previous chunk.
+The paper never claims that for conversion - it trains all parts from scratch on 134B tokens
+and measures PPL, where PHOTON is 20-50% worse than vanilla even then. The note.com author's
+"works for single-key retrieval" result is at odds with everything measured here and was later
+attributed by them to an engine bug on the failing tasks; the passing ones were not re-verified.
+Remaining ideas, each a day or more: (i) train F^(1) initialised from the LLM's own lower
+layers so the stream speaks the LLM's language; (ii) a two-stage curriculum that first trains
+the token decoder (LoRA) to read *un-compressed* previous-chunk embeddings as prefix, then
+tightens the bottleneck; (iii) much longer training.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

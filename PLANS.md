@@ -99,8 +99,12 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [~] `runs/ink16x4_r16_enc6`: `--encoder-layers 6`, R=(16,4), chat-only incl. full distilled sets;
   started 12-09 12:13, 10.5 s/step, ETA ~21:00; `scripts/after_train_hf.sh` evaluates (HF backend).
 - [x] (code, GPU-free) memory loss `--mem-lags/--beta` (README "mPHOTON additions"); tests.
-- [ ] If enc6 does not move the delta: run with `--mem-lags 2,4,8,16,32 --beta 0.3` (vLLM-servable
-  config, encoder_layers 0, R=16, chat-only).
+- [x] B `ink16x4_r16_mem` (memory loss) to 3000: heads reconstruct far chunks (cos-dist 0.3-0.4),
+  token decoder ignores them (HANDOVER 3j).
+- [x] D `ink16x4_r16_lora` (LoRA r=32 on attention + memory loss): chat loss slightly better,
+  far context unchanged (HANDOVER 3k). Export `models/mphoton-ink16x4-r16-lora` (with PEFT LoRA,
+  vLLM-servable).
+- [ ] Decide: continue (ideas in HANDOVER 3l) or conclude the verification.
 
 ## 4c. Long-context evaluation (user request 12-07)
 
