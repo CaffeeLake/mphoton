@@ -96,8 +96,11 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   Judge by longeval delta / RULER and chat-val loss, not text PPL.
   **Result (HANDOVER 3i): no change in delta / RULER; prefix carries the previous chunk only.**
 - [x] Self-distillation complete: 10k en + 5k ja with thinking blocks (continuous-submission engine loop).
-- [ ] Next run: `--encoder-layers 6` (mid-layer X^(0)), R=(16,4), chat-only data incl. the full
-  distilled sets. HF-only adapter (eval via eval.py / `--photon-backend hf`).
+- [~] `runs/ink16x4_r16_enc6`: `--encoder-layers 6`, R=(16,4), chat-only incl. full distilled sets;
+  started 12-09 12:13, 10.5 s/step, ETA ~21:00; `scripts/after_train_hf.sh` evaluates (HF backend).
+- [x] (code, GPU-free) memory loss `--mem-lags/--beta` (README "mPHOTON additions"); tests.
+- [ ] If enc6 does not move the delta: run with `--mem-lags 2,4,8,16,32 --beta 0.3` (vLLM-servable
+  config, encoder_layers 0, R=16, chat-only).
 
 ## 4c. Long-context evaluation (user request 12-07)
 

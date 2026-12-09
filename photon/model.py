@@ -40,6 +40,8 @@ class PhotonOutput:
     rec_loss: torch.Tensor
     rec_per_level: dict[int, torch.Tensor]
     logits: torch.Tensor | None = None
+    mem_loss: torch.Tensor | None = None
+    mem_per_lag: dict[int, torch.Tensor] = field(default_factory=dict)
 
 
 @dataclass
@@ -84,6 +86,9 @@ class PhotonModel(nn.Module):
         self.start = nn.ParameterList(nn.Parameter(torch.zeros(D[l + 1])) for l in range(L))
         for p in self.start:
             nn.init.normal_(p, std=0.02)
+        self.mem_heads = nn.ModuleDict({str(k): nn.Linear(D[1], D[1], bias=True) for k in cfg.mem_lags})
+        for h in self.mem_heads.values():
+            nn.init.normal_(h.weight, std=0.02); nn.init.zeros_(h.bias)
 
     # ------------------------------------------------------------------ utils
     @property
@@ -206,6 +211,15 @@ class PhotonModel(nn.Module):
                 rec[l] = (1.0 - F.cosine_similarity(Xhat[l - 1].float(), target.float(), dim=-1)).mean()
 
         cond1 = self.shifted_cond(1, Xhat[1] if self.L > 1 else X[1])
+        mem: dict[int, torch.Tensor] = {}
+        if self.mem_heads and cfg.beta > 0:
+            # cond1[:, s] conditions chunk s and is derived from chunks < s; it must recall A^(1)_{s-k}
+            for k_str, head in self.mem_heads.items():
+                k = int(k_str)
+                if cond1.shape[1] > k:
+                    pred = head(cond1[:, k:].float())
+                    target = A[1][:, :-k].float().detach()
+                    mem[k] = (1.0 - F.cosine_similarity(pred, target, dim=-1)).mean()
         emb_dec = self.backbone.decoder_embed(input_ids)
         windows = self.token_windows(cond1, emb_dec)                        # (B*M1, R1+C1, dim)
         R1, C1 = self.R(1), self.C(1)
@@ -233,9 +247,10 @@ class PhotonModel(nn.Module):
         if return_logits:
             logits = logits.view(B, T, -1)
         rec_loss = sum(rec.values()) if rec else logits.new_zeros(())
-        loss = token_loss + cfg.alpha * rec_loss
+        mem_loss = (sum(mem.values()) / len(mem)) if mem else logits.new_zeros(())
+        loss = token_loss + cfg.alpha * rec_loss + cfg.beta * mem_loss
         return PhotonOutput(loss=loss, token_loss=token_loss, rec_loss=rec_loss, rec_per_level=rec,
-                            logits=logits if return_logits else None)
+                            logits=logits if return_logits else None, mem_loss=mem_loss, mem_per_lag=mem)
 
     # ------------------------------------------------------------- generation
     @torch.no_grad()

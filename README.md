@@ -182,6 +182,16 @@ on top of vLLM's own `LLMEngine`.
    the remainder at each level populates the currently-open chunk and generation
    continues from there. Prefill is identical for both decoding modes.
 
+## mPHOTON additions beyond the paper
+
+- **Memory loss** (`--mem-lags 2,4,8,16,32 --beta 0.3`): from the level-1 latent that conditions
+  chunk `s`, linear heads must reconstruct the chunker summaries `A^(1)_{s-k}` (cosine distance).
+  Added after the diagnosis in HANDOVER 3i: with a frozen LLM the token loss only rewards the
+  previous chunk, and the hierarchy learned exactly that; this term pays for carrying far content.
+- **Mid-layer encoder input** (`--encoder-layers 6`): `X^(0)` is the LLM's hidden state after its
+  six pre-loop layers instead of the token embedding (HF backbone only).
+- Chat-only training with assistant masks, self-distilled targets, synthetic retrieval tasks.
+
 ## Status (2026-12-07)
 
 - Core + both backbones implemented; unit tests pass (teacher-forced logits ==

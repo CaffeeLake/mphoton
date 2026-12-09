@@ -43,6 +43,7 @@ def make_config(args, backbone_dim: int, enc_dim: int, vocab: int) -> PhotonConf
     cfg = PhotonConfig(chunk_sizes=chunks, prefix_lens=prefix, dims=[enc_dim] + [args.dim] * L,
                        encoder=[tf() for _ in range(L)], decoder=[tf() for _ in range(L - 1)],
                        decoder_dim=backbone_dim, alpha=args.alpha, vocab_size=vocab,
+                       mem_lags=[int(k) for k in args.mem_lags.split(",") if k], beta=args.beta,
                        token_decoder=TransformerConfig(dim=backbone_dim, n_layers=args.tok_layers,
                                                        n_heads=max(1, backbone_dim // 64)))
     cfg.validate()
@@ -73,15 +74,16 @@ def evaluate(model, loaders, device, max_batches):
     model.eval()
     res = {}
     for name, dl in loaders.items():
-        tok, rec, n = 0.0, 0.0, 0
+        tok, rec, mem, n = 0.0, 0.0, 0.0, 0
         for i, (batch, mask) in enumerate(dl):
             if i >= max_batches:
                 break
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
                 out = model(batch.to(device), loss_mask=mask.to(device))
             tok += out.token_loss.item(); rec += out.rec_loss.item(); n += 1
+            mem += out.mem_loss.item()
         if n:
-            res[name] = {"token_loss": tok / n, "ppl": math.exp(tok / n), "rec_loss": rec / n}
+            res[name] = {"token_loss": tok / n, "ppl": math.exp(tok / n), "rec_loss": rec / n, "mem_loss": mem / n}
     model.train()
     return res
 
@@ -98,6 +100,8 @@ def main():
     ap.add_argument("--scratch-dim", type=int, default=512)
     ap.add_argument("--scratch-enc-dim", type=int, default=256)
     ap.add_argument("--alpha", type=float, default=0.3)
+    ap.add_argument("--mem-lags", default="", help="memory-loss lags in chunks, e.g. 2,4,8,16,32 (mPHOTON addition)")
+    ap.add_argument("--beta", type=float, default=0.0, help="weight of the memory loss")
     ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)
@@ -204,8 +208,9 @@ def main():
         if step % args.log_every == 0 or step == 1:
             dt = time.time() - t_last; t_last = time.time()
             rec = {f"rec{l}": v.item() for l, v in res.rec_per_level.items()}
+            rec.update({f"mem{k}": v.item() for k, v in res.mem_per_lag.items()})
             entry = {"step": step, "loss": res.loss.item(), "token_loss": res.token_loss.item(),
-                     "rec_loss": res.rec_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
+                     "rec_loss": res.rec_loss.item(), "mem_loss": res.mem_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
                      "sec_per_step": dt / (args.log_every if step > 1 else 1),
                      "mem_avail_gib": mem_available_gib(),
                      "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0,

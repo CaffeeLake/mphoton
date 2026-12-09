@@ -55,6 +55,11 @@ class PhotonConfig:
     decoder_dim: int = 1664
     alpha: float = 0.3                 # weight of the recursive loss
     rec_levels: list[int] | None = None  # interfaces l where L_rec is applied (default: 2..L)
+    # memory loss (mPHOTON addition, not in the paper): from the level-1 latent conditioning chunk s,
+    # linear heads reconstruct the chunker summaries A^(1)_{s-k} for each lag k (cosine distance).
+    # Forces the hierarchy to carry far content regardless of how much the token loss asks for it.
+    mem_lags: list[int] = field(default_factory=list)
+    beta: float = 0.0                  # weight of the memory loss
     vocab_size: int = 32000            # scratch backbone only
     tie_scratch_embeddings: bool = False
     token_decoder: TransformerConfig | None = None   # scratch backbone only

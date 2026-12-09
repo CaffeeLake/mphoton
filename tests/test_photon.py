@@ -165,3 +165,24 @@ def test_loss_mask():
     g = torch.Generator().manual_seed(0)
     sub = model(ids, loss_mask=mask, window_fraction=0.1, generator=g).token_loss
     assert torch.allclose(sub, per[0, :C1].mean(), atol=1e-5)
+
+
+def test_memory_loss():
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    cfg.mem_lags, cfg.beta = [1, 2], 0.5
+    model = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).eval()
+    T = cfg.meta_context * 4
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    out = model(ids)
+    assert set(out.mem_per_lag) == {1, 2} and torch.isfinite(out.mem_loss)
+    assert torch.allclose(out.loss, out.token_loss + cfg.alpha * out.rec_loss + cfg.beta * out.mem_loss)
+    # a lag longer than the number of level-1 units is skipped; beta=0 disables the term
+    cfg.mem_lags = [1000]
+    m2 = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).eval()
+    assert m2(ids).mem_per_lag == {}
+    cfg.mem_lags, cfg.beta = [1], 0.0
+    m3 = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).eval()
+    o3 = m3(ids); assert o3.mem_per_lag == {} and torch.allclose(o3.loss, o3.token_loss + cfg.alpha * o3.rec_loss)
+    # heads do not touch generation
+    state, lg = model.prefill(ids[:, :5], "rec"); assert lg.shape == (2, cfg.vocab_size)
