@@ -70,13 +70,19 @@ class InklingVLLMBackbone(Backbone):
     def __init__(self, model_id: str = "../Inkling-2-Mini-Uncensored-V1", max_model_len: int = 4096,
                  gpu_memory_utilization: float | None = None, max_num_seqs: int = 64,
                  kv_headroom_gib: float = 6.0, enforce_eager: bool = False,
-                 kv_cache_memory_bytes: int | None = None, block_size: int | None = None):
+                 kv_cache_memory_bytes: int | None = None, block_size: int | None = None,
+                 lora_path: str | None = None, max_lora_rank: int = 64):
         super().__init__()
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         _patch_prompt_embeds_refusal()
         from vllm import LLM, SamplingParams
 
         extra = {}
+        self.lora_request = None
+        if lora_path is not None:
+            from vllm.lora.request import LoRARequest
+            extra.update(enable_lora=True, max_lora_rank=max_lora_rank, max_loras=1)
+            self.lora_request = LoRARequest("mphoton", 1, str(lora_path))
         if block_size is not None:
             # smaller KV pages: the token window is R_1 + C_1 (~20) tokens, vLLM's default 64-token
             # pages for the attention groups waste ~3/4 of every window's allocation
@@ -139,7 +145,7 @@ class InklingVLLMBackbone(Backbone):
                 embeds = torch.cat([embeds, torch.zeros(r, self.dim, dtype=prefix.dtype)], 0)
             reqs.append({"prompt_embeds": embeds, "prompt_token_ids": [0] * R + known[b],
                          "prompt_is_token_ids": [False] * R + [True] * r})
-        outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False)
+        outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False, lora_request=self.lora_request)
         ids = [list(o.outputs[0].token_ids)[:n_new] for o in outs]
         assert all(len(x) == n_new for x in ids), [len(x) for x in ids]
         return torch.tensor(ids, dtype=torch.long, device=device)

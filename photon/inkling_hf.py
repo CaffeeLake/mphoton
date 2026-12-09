@@ -24,7 +24,8 @@ class InklingHFBackbone(Backbone):
     def __init__(self, model_id: str = "../Inkling-2-Mini-Uncensored-V1", device: str = "cuda",
                  dtype: torch.dtype = torch.bfloat16, experts_implementation: str | None = None,
                  activation_checkpointing: bool = True, drop_vision: bool = True,
-                 packed_experts: bool = True, use_triton: bool = True, encoder_layers: int = 0):
+                 packed_experts: bool = True, use_triton: bool = True, encoder_layers: int = 0,
+                 lora_rank: int = 0, lora_alpha: float | None = None):
         """``encoder_layers`` > 0 makes ``encoder_embed`` return the hidden state after that many
         pre-loop LLM layers instead of the embedding (richer X^(0) for the hierarchy; costs a
         partial LLM pass over the full sequence at training and prefill time)."""
@@ -47,6 +48,14 @@ class InklingHFBackbone(Backbone):
         model.eval()
         for p in model.parameters():
             p.requires_grad_(False)
+        self.lora_rank = lora_rank
+        if lora_rank > 0:
+            from .lora import attach_lora, lora_parameters
+            n = attach_lora(model.model.language_model, rank=lora_rank, alpha=lora_alpha)
+            for p in lora_parameters(model.model.language_model):
+                p.requires_grad_(True)
+            self.trainable = True          # state_dict of the backbone now carries trainable (LoRA) tensors
+            self._lora_count = n
         self.lm = model
         self.text = model.model.language_model
         self.lm_head = model.lm_head
@@ -58,6 +67,14 @@ class InklingHFBackbone(Backbone):
         self.checkpointing = activation_checkpointing
         if activation_checkpointing:
             self.text.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+
+    def lora_tensors(self) -> dict:
+        from .lora import lora_state_dict
+        return lora_state_dict(self.text) if self.lora_rank > 0 else {}
+
+    def load_lora(self, sd: dict) -> int:
+        from .lora import load_lora_state_dict
+        return load_lora_state_dict(self.text, sd)
 
     # -- embeddings ---------------------------------------------------------
     def encoder_embed(self, ids):

@@ -146,9 +146,12 @@ class PhotonScorer:
             from photon.inkling_hf import InklingHFBackbone
             from photon.model import PhotonModel
             cfg, weights, meta = load_adapter(adapter)
-            bb = InklingHFBackbone(meta["base_model"], activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0))
+            bb = InklingHFBackbone(meta["base_model"], activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0),
+                                   lora_rank=getattr(cfg, "lora_rank", 0), lora_alpha=getattr(cfg, "lora_alpha", None) or None)
             self.model = PhotonModel(cfg, bb)
             self.model.load_state_dict(weights, strict=False)
+            if meta.get("lora_tensors"):
+                bb.load_lora(meta["lora_tensors"])
             for n, p in self.model.named_parameters():
                 if not n.startswith("backbone."):
                     p.data = p.data.to("cuda")

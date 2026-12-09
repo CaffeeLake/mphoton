@@ -35,6 +35,7 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
     out.mkdir(parents=True, exist_ok=True)
     cfg = PhotonConfig.load(run / "config.json")
     state = torch.load(run / checkpoint, map_location="cpu", weights_only=False)
+    lora = state["model"].pop("__lora__", None)
     weights = {k: v.to(dtype).contiguous() for k, v in state["model"].items() if not k.startswith("backbone.")}
     save_file(weights, str(out / "adapter.safetensors"), metadata={"format": "pt"})
     base_abs = str(Path(base_model).resolve())
@@ -42,6 +43,19 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
             "photon": cfg.to_dict(), "base_model": base_abs, "step": state.get("step"),
             "dtype": str(dtype).replace("torch.", ""), "source_run": str(run.resolve()),
             "n_params": sum(v.numel() for v in weights.values())}
+    if lora:
+        # PEFT-format LoRA for the LLM's attention projections (served by vLLM's Inkling2 LoRA support)
+        ldir = out / "lora"; ldir.mkdir(exist_ok=True)
+        save_file({k: v.to(torch.bfloat16).contiguous() for k, v in lora.items()}, str(ldir / "adapter_model.safetensors"),
+                  metadata={"format": "pt"})
+        (ldir / "adapter_config.json").write_text(json.dumps({
+            "peft_type": "LORA", "task_type": "CAUSAL_LM", "base_model_name_or_path": base_abs,
+            "r": cfg.lora_rank, "lora_alpha": cfg.lora_alpha, "lora_dropout": 0.0, "bias": "none",
+            "fan_in_fan_out": False, "init_lora_weights": True, "use_rslora": False,
+            "target_modules": ["wq_du", "wk_dv", "wv_dv", "wo_ud"], "modules_to_save": None,
+            "rank_pattern": {}, "alpha_pattern": {}}, indent=2))
+        meta["lora"] = {"dir": "lora", "rank": cfg.lora_rank, "alpha": cfg.lora_alpha,
+                        "n_params": sum(v.numel() for v in lora.values())}
     (out / "photon_config.json").write_text(json.dumps(meta, indent=2))
     if link_base:
         link = out / "base"
@@ -63,6 +77,9 @@ def load_adapter(adapter_dir: str | Path):
     meta["base_model"] = base
     cfg = PhotonConfig.from_dict(meta["photon"])
     weights = load_file(str(adapter_dir / "adapter.safetensors"))
+    if "lora" in meta:
+        meta["lora_path"] = str((adapter_dir / meta["lora"]["dir"]).resolve())
+        meta["lora_tensors"] = load_file(str(adapter_dir / meta["lora"]["dir"] / "adapter_model.safetensors"))
     return cfg, weights, meta
 
 

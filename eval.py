@@ -30,10 +30,14 @@ MODEL_ID = "../Inkling-2-Mini-Uncensored-V1"
 
 def load_run(run: Path):
     cfg = PhotonConfig.load(run / "config.json")
-    backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0))
+    backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0),
+                                 lora_rank=getattr(cfg, "lora_rank", 0), lora_alpha=getattr(cfg, "lora_alpha", None) or None)
     model = PhotonModel(cfg, backbone)
-    state = torch.load(run / "last.pt", map_location="cpu")
+    state = torch.load(run / "last.pt", map_location="cpu", weights_only=False)
+    lora = state["model"].pop("__lora__", None)
     missing, unexpected = model.load_state_dict(state["model"], strict=False)
+    if lora is not None:
+        print("loaded LoRA adapters:", backbone.load_lora(lora))
     assert all(k.startswith("backbone.") for k in missing), missing[:5]
     for n, p in model.named_parameters():
         if not n.startswith("backbone."):

@@ -23,8 +23,11 @@ ap.add_argument("run"); ap.add_argument("--ckpt", default="last.pt"); ap.add_arg
 args = ap.parse_args()
 cfg = PhotonConfig.load(f"{args.run}/config.json")
 state = torch.load(f"{args.run}/{args.ckpt}", map_location="cpu", weights_only=False)
-bb = InklingHFBackbone("../Inkling-2-Mini-Uncensored-V1", activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0))
+bb = InklingHFBackbone("../Inkling-2-Mini-Uncensored-V1", activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0),
+                       lora_rank=getattr(cfg, "lora_rank", 0), lora_alpha=getattr(cfg, "lora_alpha", None) or None)
+lora = state["model"].pop("__lora__", None)
 model = PhotonModel(cfg, bb); model.load_state_dict(state["model"], strict=False)
+if lora is not None: print("LoRA adapters loaded:", bb.load_lora(lora))
 for n, p in model.named_parameters():
     if not n.startswith("backbone."): p.data = p.data.to("cuda")
 model.eval()

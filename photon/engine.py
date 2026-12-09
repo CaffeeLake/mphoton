@@ -98,7 +98,8 @@ class PhotonEngine:
         backbone = InklingVLLMBackbone(meta["base_model"], max_model_len=max_model_len or max(64, window + 16),
                                        max_num_seqs=max_num_seqs, kv_headroom_gib=kv_headroom_gib,
                                        enforce_eager=enforce_eager, kv_cache_memory_bytes=kv_cache_memory_bytes,
-                                       block_size=block_size)
+                                       block_size=block_size, lora_path=meta.get("lora_path"),
+                                       max_lora_rank=max(16, int(meta.get("lora", {}).get("rank", 16))))
         model = PhotonModel(cfg, backbone)
         missing, unexpected = model.load_state_dict(weights, strict=False)
         assert not unexpected, unexpected[:5]
@@ -172,7 +173,7 @@ class PhotonEngine:
                                  seed=p.seed, stop_token_ids=stops or None, ignore_eos=p.ignore_eos,
                                  skip_special_tokens=False, detokenize=False)
         sub_id = f"{seq.req_id}/c{len(seq.generated) // self.C1}"
-        self.llm_engine.add_request(sub_id, prompt, sp)
+        self.llm_engine.add_request(sub_id, prompt, sp, lora_request=self.backbone.lora_request)
         seq.sub_id, seq.sub_seen, seq.sub_budget = sub_id, 0, n_new
         self.sub_to_seq[sub_id] = seq.req_id
 

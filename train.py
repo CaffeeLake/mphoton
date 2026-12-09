@@ -57,16 +57,22 @@ def build(args):
         backbone = ScratchBackbone(cfg, cfg.token_decoder)
     else:
         from photon.inkling_hf import InklingHFBackbone
-        backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=True, encoder_layers=args.encoder_layers)
+        backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=True, encoder_layers=args.encoder_layers,
+                                     lora_rank=args.lora_rank, lora_alpha=args.lora_alpha)
         cfg = make_config(args, backbone.dim, backbone.enc_dim, backbone.vocab_size)
         cfg.encoder_layers = args.encoder_layers
+        cfg.lora_rank, cfg.lora_alpha = args.lora_rank, (args.lora_alpha or args.lora_rank)
     model = PhotonModel(cfg, backbone)
     return cfg, model
 
 
 def trainable_state(model: PhotonModel) -> dict:
-    return {k: v for k, v in model.state_dict().items() if not k.startswith("backbone.")
-            or model.backbone.trainable}
+    sd = {k: v for k, v in model.state_dict().items() if not k.startswith("backbone.")}
+    if getattr(model.backbone, "lora_rank", 0):
+        sd["__lora__"] = model.backbone.lora_tensors()          # PEFT-format dict, checkpoint names
+    elif model.backbone.trainable:
+        sd.update({k: v for k, v in model.state_dict().items() if k.startswith("backbone.")})
+    return sd
 
 
 @torch.no_grad()
@@ -102,6 +108,9 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.3)
     ap.add_argument("--mem-lags", default="", help="memory-loss lags in chunks, e.g. 2,4,8,16,32 (mPHOTON addition)")
     ap.add_argument("--beta", type=float, default=0.0, help="weight of the memory loss")
+    ap.add_argument("--lora-rank", type=int, default=0, help="LoRA on the LLM's attention projections (0 = frozen)")
+    ap.add_argument("--lora-alpha", type=float, default=None)
+    ap.add_argument("--lora-lr", type=float, default=None, help="learning rate for LoRA params (default: --lr)")
     ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)
@@ -143,15 +152,26 @@ def main():
     n_params = sum(p.numel() for p in params)
     print(f"trainable params: {n_params/1e6:.1f}M  meta-context {cfg.meta_context}  MemAvailable {mem_available_gib():.1f} GiB", flush=True)
 
-    decay = [p for p in params if p.dim() >= 2]
-    no_decay = [p for p in params if p.dim() < 2]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": args.wd}, {"params": no_decay, "weight_decay": 0.0}],
-                            lr=args.lr, betas=(0.9, 0.95))
+    lora_ids = set()
+    if getattr(model.backbone, "lora_rank", 0):
+        from photon.lora import lora_parameters
+        lora_ids = {id(p) for p in lora_parameters(model.backbone.text)}
+    hier = [p for p in params if id(p) not in lora_ids]
+    lora_p = [p for p in params if id(p) in lora_ids]
+    groups = [{"params": [p for p in hier if p.dim() >= 2], "weight_decay": args.wd, "lr_scale": 1.0},
+              {"params": [p for p in hier if p.dim() < 2], "weight_decay": 0.0, "lr_scale": 1.0}]
+    if lora_p:
+        groups.append({"params": lora_p, "weight_decay": 0.0, "lr_scale": (args.lora_lr or args.lr) / args.lr})
+        print(f"LoRA params: {sum(p.numel() for p in lora_p)/1e6:.1f}M in {len(lora_p)//2} adapters", flush=True)
+    opt = torch.optim.AdamW(groups, lr=args.lr, betas=(0.9, 0.95))
     step = 0
     ck = out / "last.pt"
     if args.resume and ck.exists():
-        state = torch.load(ck, map_location=device)
+        state = torch.load(ck, map_location=device, weights_only=False)
+        lora = state["model"].pop("__lora__", None)
         model.load_state_dict(state["model"], strict=False)
+        if lora is not None:
+            model.backbone.load_lora(lora)
         opt.load_state_dict(state["opt"])
         step = state["step"]
         print(f"resumed at step {step}")
@@ -193,7 +213,7 @@ def main():
             it = iter(dl); batch = next(it)
         batch, mask = batch[0].to(device), batch[1].to(device)
         for g in opt.param_groups:
-            g["lr"] = lr_at(step)
+            g["lr"] = lr_at(step) * g.get("lr_scale", 1.0)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
             res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask)
         (res.loss / args.grad_accum).backward()

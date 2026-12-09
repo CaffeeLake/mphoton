@@ -16,8 +16,10 @@ from photon.data import load_corpus, ChatDataset
 
 adapter = sys.argv[1]; corpus = sys.argv[2] if len(sys.argv) > 2 else "valchat_en"
 cfg, weights, meta = load_adapter(adapter)
-bb = InklingHFBackbone(meta["base_model"], activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0))
+bb = InklingHFBackbone(meta["base_model"], activation_checkpointing=False, encoder_layers=getattr(cfg, "encoder_layers", 0),
+                                   lora_rank=getattr(cfg, "lora_rank", 0), lora_alpha=getattr(cfg, "lora_alpha", None) or None)
 model = PhotonModel(cfg, bb); model.load_state_dict(weights, strict=False)
+if meta.get("lora_tensors"): bb.load_lora(meta["lora_tensors"])
 for n, p in model.named_parameters():
     if not n.startswith("backbone."): p.data = p.data.to("cuda")
 model.eval()
