@@ -156,6 +156,65 @@ class InklingVLLMBackbone(Backbone):
         outs = self.llm.generate(reqs, self.sampling(n_new), use_tqdm=False)
         return torch.tensor([list(o.outputs[0].token_ids)[:n_new] for o in outs], dtype=torch.long)
 
+    # -- top-level encoder through the LLM (llm_encoder variant) --------------
+    class _LatentCache:
+        """The vLLM backbone keeps no KV across calls for this path; the cache is the latent
+        history itself and the LLM is re-run over it at every top-level step (O(M_L^2) total,
+        M_L = T / meta_context, so cheap: 64k tokens = 1k latents)."""
+
+        def __init__(self):
+            self.latents: torch.Tensor | None = None   # (B, n, dim) bf16
+
+        @property
+        def seq_len(self):
+            return 0 if self.latents is None else self.latents.shape[1]
+
+        def num_bytes(self):
+            return 0 if self.latents is None else self.latents.numel() * self.latents.element_size()
+
+    def new_cache(self):
+        return self._LatentCache()
+
+    @torch.no_grad()
+    def decode_step(self, embeds: torch.Tensor, cache: "_LatentCache") -> torch.Tensor:
+        """Append latents (B, s, dim) and return the LLM's final hidden states for them (B, s, dim)."""
+        embeds = embeds.to(self.model_dtype)
+        cache.latents = embeds if cache.latents is None else torch.cat([cache.latents, embeds], 1)
+        full = cache.latents
+        B, n, _ = full.shape
+        hidden = self._hidden_for_embeds([full[b].cpu() for b in range(B)])   # list of (n, dim)
+        return torch.stack([h[-embeds.shape[1]:] for h in hidden]).to(embeds.device)
+
+    @torch.no_grad()
+    def decode(self, embeds: torch.Tensor) -> torch.Tensor:
+        B = embeds.shape[0]
+        hidden = self._hidden_for_embeds([embeds[b].to(self.model_dtype).cpu() for b in range(B)])
+        return torch.stack(hidden).to(embeds.device)
+
+    def _hidden_for_embeds(self, rows: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Run pure-embedding prompts and capture the final hidden state of every position via a
+        forward hook on the inner model (vLLM returns no hidden states itself). One request per row,
+        all in one engine call; the hook sees the flattened batch, split by the request lengths."""
+        captured = []
+        handle = self.text.register_forward_hook(lambda m, i, o: captured.append((o[0] if isinstance(o, tuple) else o).detach()))
+        try:
+            sp = self.SamplingParams(max_tokens=1, temperature=0.0, detokenize=False)
+            reqs = [{"prompt_embeds": r} for r in rows]
+            self.llm.generate(reqs, sp, use_tqdm=False)
+        finally:
+            handle.remove()
+        # The engine is otherwise idle (this call owns it), so the captured steps are: one or more
+        # prefill steps covering exactly sum(len) rows in request order, then decode steps of
+        # len(rows) rows each. Take rows until the prompt total is reached.
+        total = sum(r.shape[0] for r in rows)
+        flat = torch.cat([c for c in captured if c.dim() == 2], 0)
+        assert flat.shape[0] >= total, (flat.shape, total)
+        flat = flat[:total]
+        out, off = [], 0
+        for r in rows:
+            out.append(flat[off: off + r.shape[0]].clone()); off += r.shape[0]
+        return out
+
     # -- memory accounting --------------------------------------------------
     @staticmethod
     def estimate_kv_bytes_per_token(model_id: str) -> int:

@@ -90,6 +90,43 @@ class Backbone(nn.Module):
         return torch.stack(out, dim=1) if out else known.new_zeros(B, 0)
 
 
+class LLMEncoder(nn.Module):
+    """F^(L) realised by the frozen token decoder: the chunk latents A^(L) (width = backbone.dim)
+    are fed as input embeddings, the LLM's final hidden state is the contextualised stream X^(L).
+
+    Same contract as ``CausalTransformer``: ``forward(x, cache)`` appends to the backbone cache.
+    A learned per-channel gain (initialised to the embedding RMS) scales the latents into the
+    range the LLM expects at its input; ``out_norm`` RMS-normalises the output so downstream
+    converters see a stable scale.
+    """
+
+    def __init__(self, backbone: "Backbone"):
+        super().__init__()
+        from .layers import RMSNorm
+        self.backbone = [backbone]                        # list: not a registered submodule
+        self.in_norm = RMSNorm(backbone.dim)
+        scale = backbone.decoder_embed_scale()
+        with torch.no_grad():
+            if isinstance(scale, torch.Tensor):
+                self.in_norm.weight.copy_(scale.float().reshape(-1))
+            else:
+                self.in_norm.weight.fill_(float(scale))
+        self.out_norm = RMSNorm(backbone.dim)
+
+    @property
+    def cfg(self):
+        return self
+
+    def new_cache(self):
+        return self.backbone[0].new_cache()
+
+    def forward(self, x: torch.Tensor, cache=None) -> torch.Tensor:
+        bb = self.backbone[0]
+        emb = self.in_norm(x)
+        h = bb.decode_step(emb, cache) if cache is not None else bb.decode(emb)
+        return self.out_norm(h.float()).to(x.dtype)
+
+
 class ScratchBackbone(Backbone):
     """Paper-style from-scratch token level: separate encoder / decoder embedders,
     a LLaMA-style local decoder and an untied LM head."""

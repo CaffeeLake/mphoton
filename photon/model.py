@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .backbone import Backbone, Sampler, greedy
+from .backbone import Backbone, LLMEncoder, Sampler, greedy
 from .config import PhotonConfig
 from .layers import CausalTransformer, KVCache
 from .modules import Chunker, Converter
@@ -62,7 +62,9 @@ class GenState:
     generated: int = 0
 
     def cache_bytes(self, model: "PhotonModel") -> dict[str, int]:
-        enc = sum(c.num_bytes() for c in self.enc_caches.values())
+        def nbytes(l, c):
+            return c.num_bytes() if hasattr(c, "num_bytes") else model.backbone.cache_bytes(c)
+        enc = sum(nbytes(l, c) for l, c in self.enc_caches.items())
         dec = sum(c.num_bytes() for c in self.dec_caches.values())
         return {"encoder": enc, "decoder": dec}
 
@@ -77,7 +79,11 @@ class PhotonModel(nn.Module):
         L = cfg.num_levels
         C, R, D = cfg.chunk_sizes, cfg.prefix_lens, cfg.dims
         self.chunkers = nn.ModuleList(Chunker(C[l], D[l], D[l + 1]) for l in range(L))
-        self.encoders = nn.ModuleList(CausalTransformer(cfg.encoder[l]) for l in range(L))
+        encs = [CausalTransformer(cfg.encoder[l]) for l in range(L)]
+        if getattr(cfg, "llm_encoder", False):
+            assert D[L] == backbone.dim, f"llm_encoder needs dims[L] == backbone.dim ({D[L]} vs {backbone.dim})"
+            encs[L - 1] = LLMEncoder(backbone)
+        self.encoders = nn.ModuleList(encs)
         # U^(1) writes into the token-decoder space; U^(l>=2) into the level-(l-1) latent space
         convs = [Converter(D[1], backbone.dim, R[0], norm_init=backbone.decoder_embed_scale())]
         convs += [Converter(D[l + 1], D[l], R[l]) for l in range(1, L)]

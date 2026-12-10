@@ -70,6 +70,10 @@ class PhotonConfig:
     # previous chunk* (requires R_1 == C_1); the hierarchy is bypassed and only the LoRA learns to read
     # chunk content from the prefix position. Stage 2 switches back to the converter output.
     raw_prefix: bool = False
+    # top-level context encoder F^(L) = the frozen LLM itself, run over the chunk latents as input
+    # embeddings (idea taken from kiyo2010's re-implementation, re-implemented): requires
+    # dims[L] == backbone.dim; the latent stream then lives in the LLM's own representation space.
+    llm_encoder: bool = False
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -90,7 +94,7 @@ class PhotonConfig:
         assert L >= 1
         assert len(self.prefix_lens) == L, "one R_l per level"
         assert len(self.dims) == L + 1, "dims = [D_0, D_1, ..., D_L]"
-        assert len(self.encoder) == L, "one context encoder per level"
+        assert len(self.encoder) == L, "one context encoder per level (the top one is ignored with llm_encoder)"
         assert len(self.decoder) == L - 1, "one context decoder per level l >= 2 (level 1 is the backbone)"
         for l in range(L):
             assert self.encoder[l].dim == self.dims[l + 1]

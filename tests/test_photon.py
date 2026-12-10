@@ -203,3 +203,31 @@ def test_raw_prefix_stage1():
     lg = model(ids2, return_logits=True).logits[0]
     assert not torch.allclose(base[C1:2 * C1], lg[C1:2 * C1], atol=1e-6)      # chunk 1 sees chunk 0 (prefix)
     assert torch.allclose(base[2 * C1:], lg[2 * C1:], atol=1e-6)              # chunk 2+ do not
+
+
+def test_llm_encoder_variant():
+    """F^(L) = the backbone itself: training forward, teacher-forced == streamed logits, cache accounting."""
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    cfg.dims[2] = cfg.decoder_dim; cfg.llm_encoder = True
+    from photon.config import TransformerConfig
+    cfg.encoder[1] = TransformerConfig(dim=cfg.decoder_dim, n_layers=0, n_heads=1)
+    cfg.validate()
+    bb = ScratchBackbone(cfg, cfg.token_decoder)
+    model = PhotonModel(cfg, bb).eval()
+    from photon.backbone import LLMEncoder
+    assert isinstance(model.encoders[1], LLMEncoder)
+    T = cfg.meta_context * 3
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    tf = model(ids, return_logits=True)
+    assert torch.isfinite(tf.loss)
+    for mode in ("rec", "hier"):
+        P = cfg.meta_context + 2
+        state, logits = model.prefill(ids[:, :P], mode)
+        assert torch.allclose(logits, tf.logits[:, P], atol=1e-4)
+        for t in range(P, T - 1):
+            logits = model.step(state, ids[:, t])
+            assert torch.allclose(logits, tf.logits[:, t + 1], atol=1e-4), (mode, t)
+        assert state.cache_bytes(model)["encoder"] > 0
+    # the top-level cache holds one entry per meta-context
+    assert state.enc_caches[2].seq_len == (T - 1) // cfg.meta_context

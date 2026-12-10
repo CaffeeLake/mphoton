@@ -40,8 +40,14 @@ def make_config(args, backbone_dim: int, enc_dim: int, vocab: int) -> PhotonConf
     prefix = [int(r) for r in args.prefix.split(",")]
     L = len(chunks)
     tf = lambda: TransformerConfig(dim=args.dim, n_layers=args.layers, n_heads=args.dim // 128)
-    cfg = PhotonConfig(chunk_sizes=chunks, prefix_lens=prefix, dims=[enc_dim] + [args.dim] * L,
-                       encoder=[tf() for _ in range(L)], decoder=[tf() for _ in range(L - 1)],
+    dims = [enc_dim] + [args.dim] * L
+    if args.llm_encoder:
+        dims[L] = backbone_dim                                   # top stream in the LLM's space
+    encs = [tf() for _ in range(L)]
+    if args.llm_encoder:
+        encs[L - 1] = TransformerConfig(dim=backbone_dim, n_layers=0, n_heads=1)   # placeholder: the LLM is F^(L)
+    cfg = PhotonConfig(chunk_sizes=chunks, prefix_lens=prefix, dims=dims,
+                       encoder=encs, decoder=[tf() for _ in range(L - 1)],
                        decoder_dim=backbone_dim, alpha=args.alpha, vocab_size=vocab,
                        mem_lags=[int(k) for k in args.mem_lags.split(",") if k], beta=args.beta,
                        token_decoder=TransformerConfig(dim=backbone_dim, n_layers=args.tok_layers,
@@ -63,6 +69,7 @@ def build(args):
         cfg.encoder_layers = args.encoder_layers
         cfg.lora_rank, cfg.lora_alpha = args.lora_rank, (args.lora_alpha or args.lora_rank)
         cfg.raw_prefix = args.raw_prefix
+        cfg.llm_encoder = args.llm_encoder
     model = PhotonModel(cfg, backbone)
     return cfg, model
 
@@ -114,6 +121,7 @@ def main():
     ap.add_argument("--lora-lr", type=float, default=None, help="learning rate for LoRA params (default: --lr)")
     ap.add_argument("--raw-prefix", action="store_true", help="curriculum stage 1: prefix = previous chunk embeddings, LoRA only")
     ap.add_argument("--init-from", default=None, help="checkpoint (.pt) whose hierarchy/LoRA weights initialise this run")
+    ap.add_argument("--llm-encoder", action="store_true", help="F^(L) = the frozen LLM over chunk latents (dims[L] = LLM width)")
     ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)

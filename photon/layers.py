@@ -161,8 +161,8 @@ class CausalTransformer(nn.Module):
         self.head_dim = cfg.dim // cfg.n_heads
         self.apply(self._init)
         for blk in self.layers:   # scaled init for the residual writers
-            nn.init.normal_(blk.attn.o_proj.weight, std=0.02 / (2 * cfg.n_layers) ** 0.5)
-            nn.init.normal_(blk.ffn.down_proj.weight, std=0.02 / (2 * cfg.n_layers) ** 0.5)
+            nn.init.normal_(blk.attn.o_proj.weight, std=0.02 / (2 * max(1, cfg.n_layers)) ** 0.5)
+            nn.init.normal_(blk.ffn.down_proj.weight, std=0.02 / (2 * max(1, cfg.n_layers)) ** 0.5)
 
     @staticmethod
     def _init(m):
