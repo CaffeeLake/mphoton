@@ -417,6 +417,20 @@ stream speak the LLM's language for free (idea (i) of 3l, without new weights); 
 side channel is a legitimate *engineering* addition for exact-match needs, but it is not PHOTON
 and would have to be labelled as such; not planned.
 
+### 3m (cont.) Stage 1 final (12-10 17:10, `runs/stage1_lora`, lr 1e-4, 1000 steps)
+
+valchat_en 1.705 / valthink_en 1.448 / val_en 2.975 (step 1000, monotone from 1.758 / 1.566 /
+3.006 at step 100). Probe: val_en last-64 loss 2.41 at every K (the raw prefix is exactly one
+chunk, so the range is 32 tokens by construction; the number itself - 2.41 vs 3.55 for the
+hierarchy runs - is the ceiling stage 2 is chasing). 26 of 1000 steps hit a non-finite grad and
+were skipped by the new guard; no divergence. `best.pt` = step 1000 is the stage-2 init.
+
+Reading: an attention LoRA of 13M params lets the frozen Inkling use 16 uncompressed prefix
+embeddings almost as well as real context (vanilla loss on the same tail is ~2.2). Whether that
+readout survives when the prefix is the *converter's* output is what stage 2 tests; the
+llm-encoder run (F^(2) = the LLM, running now, 11.2 s/step, ETA 02:45) tests the orthogonal idea
+that the latent stream itself should live in the LLM's representation space.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
