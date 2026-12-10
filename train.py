@@ -216,6 +216,8 @@ def main():
     t_last = time.time()
     it = iter(dl)
     micro = 0
+    nan_steps = 0
+    best_eval = float("inf")
     while step < args.steps:
         while mem_available_gib() < args.mem_floor:
             print(f"MemAvailable {mem_available_gib():.1f} GiB < floor; waiting", flush=True); time.sleep(30)
@@ -228,12 +230,24 @@ def main():
             g["lr"] = lr_at(step) * g.get("lr_scale", 1.0)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
             res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask)
+        if not torch.isfinite(res.loss):
+            nan_steps += 1
+            print(f"non-finite loss at step {step + 1} (skip {nan_steps})", flush=True)
+            opt.zero_grad(set_to_none=True)
+            if nan_steps > 20:
+                raise SystemExit("too many non-finite losses; aborting")
+            continue
         (res.loss / args.grad_accum).backward()
         micro += 1
         if micro < args.grad_accum:
             continue
         micro = 0
         gnorm = torch.nn.utils.clip_grad_norm_(params, args.clip)
+        if not torch.isfinite(gnorm):
+            nan_steps += 1
+            print(f"non-finite grad at step {step + 1} (skip {nan_steps})", flush=True)
+            opt.zero_grad(set_to_none=True)
+            continue
         opt.step(); opt.zero_grad(set_to_none=True)
         step += 1
         prog.update(step)
@@ -253,6 +267,10 @@ def main():
             ev = evaluate(model, val_loaders, device, args.eval_batches)
             entry = {"step": step, "eval": ev}
             print(json.dumps(entry), flush=True); log.write(json.dumps(entry) + "\n"); log.flush()
+            score = sum(v["token_loss"] for v in ev.values()) / max(1, len(ev))
+            if score == score and score < best_eval:          # not NaN and improved
+                best_eval = score
+                torch.save({"model": trainable_state(model), "step": step, "config": cfg.to_dict(), "eval": ev}, out / "best.pt")
         if step % args.save_every == 0 or step == args.steps:
             torch.save({"model": trainable_state(model), "opt": opt.state_dict(), "step": step,
                         "config": cfg.to_dict()}, ck)

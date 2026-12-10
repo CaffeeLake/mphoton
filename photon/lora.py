@@ -37,7 +37,10 @@ class LoRALinear(nn.Module):
 
     def forward(self, x):
         out = self.base(x)
-        delta = (self.dropout(x).to(self.lora_A.dtype) @ self.lora_A.t() @ self.lora_B.t()) * self.scaling
+        # fp32 adapter path, outside autocast so the low-rank product does not run in bf16 (NaN at lr 3e-4 once)
+        with torch.autocast(device_type="cuda", enabled=False):
+            xf = self.dropout(x).float()
+            delta = (xf @ self.lora_A.t() @ self.lora_B.t()) * self.scaling
         return out + delta.to(out.dtype)
 
 
