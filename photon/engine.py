@@ -79,7 +79,7 @@ class PhotonEngine:
     def from_adapter(cls, adapter_dir: str | Path, max_num_seqs: int = 128, kv_headroom_gib: float = 4.0,
                      max_model_len: int | None = None, enforce_eager: bool = False,
                      max_total_tokens: int | None = None, kv_cache_memory_bytes: int | None = None,
-                     block_size: int | None = None) -> "PhotonEngine":
+                     block_size: int | None = None, max_latent_context: int = 65536) -> "PhotonEngine":
         """``max_total_tokens`` (SGLang's --max-total-tokens): cap on context tokens (prompt + max_tokens,
         reserved at admission) summed over live sequences; also sizes vLLM's KV pool so that it holds one
         token window per possible live sequence, unless ``kv_cache_memory_bytes`` is given explicitly."""
@@ -88,6 +88,10 @@ class PhotonEngine:
             raise NotImplementedError("adapter uses mid-layer encoder input (encoder_layers > 0); the vLLM backbone "
                                       "cannot compute it - use the HF backbone (eval.py / --photon-backend hf)")
         window = cfg.prefix_lens[0] + cfg.chunk_sizes[0]
+        if getattr(cfg, "llm_encoder", False):
+            # the LLM also runs over the top-level latent stream: one position per meta-context,
+            # so the engine must admit prompts of (context / meta_context) latents
+            max_model_len = max(max_model_len or 0, window + 16, (max_latent_context // cfg.meta_context) + 16)
         if max_total_tokens is not None and kv_cache_memory_bytes is None:
             # the LLM holds at most `window` tokens per live sequence; blocks are up to 64 tokens, so
             # budget one 64-token block per sequence, for as many sequences as the token cap allows

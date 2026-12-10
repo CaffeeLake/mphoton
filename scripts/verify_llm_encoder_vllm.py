@@ -12,7 +12,7 @@ if sys.argv[1] == "hf":
     torch.save(outs, "/tmp/opencode/llmenc_hf.pt"); print("saved hf", [o.shape for o in outs])
 else:
     from photon.inkling_vllm import InklingVLLMBackbone
-    bb = InklingVLLMBackbone("../Inkling-2-Mini-Uncensored-V1", max_model_len=64, max_num_seqs=8, kv_headroom_gib=4)
+    bb = InklingVLLMBackbone("../Inkling-2-Mini-Uncensored-V1", max_model_len=256, max_num_seqs=8, kv_headroom_gib=4)
     outs = bb._hidden_for_embeds(lat)
     ref = torch.load("/tmp/opencode/llmenc_hf.pt")
     for o, r in zip(outs, ref):

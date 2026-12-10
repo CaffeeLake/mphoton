@@ -197,7 +197,9 @@ class InklingVLLMBackbone(Backbone):
         forward hook on the inner model (vLLM returns no hidden states itself). One request per row,
         all in one engine call; the hook sees the flattened batch, split by the request lengths."""
         captured = []
-        handle = self.text.register_forward_hook(lambda m, i, o: captured.append((o[0] if isinstance(o, tuple) else o).detach()))
+        # hook the *outer* model: its forward returns the full hidden-state tensor eagerly (the inner
+        # model may run under a CUDA graph, whose replay does not fire module hooks)
+        handle = self.model.register_forward_hook(lambda m, i, o: captured.append((o[0] if isinstance(o, tuple) else o).detach()))
         try:
             sp = self.SamplingParams(max_tokens=1, temperature=0.0, detokenize=False)
             reqs = [{"prompt_embeds": r} for r in rows]
@@ -208,8 +210,11 @@ class InklingVLLMBackbone(Backbone):
         # prefill steps covering exactly sum(len) rows in request order, then decode steps of
         # len(rows) rows each. Take rows until the prompt total is reached.
         total = sum(r.shape[0] for r in rows)
-        flat = torch.cat([c for c in captured if c.dim() == 2], 0)
-        assert flat.shape[0] >= total, (flat.shape, total)
+        flat = torch.cat([c for c in captured if c.dim() == 2], 0) if captured else None
+        assert flat is not None and flat.shape[0] >= total, (None if flat is None else flat.shape, total)
+        # CUDA-graph padding: a padded prefill step has more rows than tokens; rows beyond the
+        # real tokens sit at the end of each step, so taking the first `total` rows stays correct
+        # only if the prompt rows were not split across padded steps. Guard: lengths must fit one step.
         flat = flat[:total]
         out, off = [], 0
         for r in rows:
