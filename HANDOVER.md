@@ -431,6 +431,28 @@ readout survives when the prefix is the *converter's* output is what stage 2 tes
 llm-encoder run (F^(2) = the LLM, running now, 11.2 s/step, ETA 02:45) tests the orthogonal idea
 that the latent stream itself should live in the LLM's representation space.
 
+## 3n. `ink16x4_r16_llmenc` (F^(2) = the frozen LLM; 12-10 17:18 -> 12-11 03:24, 11.2 s/step)
+
+| | D lora+mem | **llmenc** (no LoRA) |
+|---|---|---|
+| valchat_en / valthink_en | 2.727 / 2.257 | **2.697 / 2.244** |
+| range val_en K=128 / 2048 | 3.573 / 3.575 | 3.607 / 3.585 |
+| long_en delta 4k | -0.002 | +0.002 |
+| mem cos-dist lag 2 / 32 | 0.27 / 0.40 | 0.37 / 0.44 |
+
+Best chat-val loss of any hierarchy run so far, without decoder LoRA, and the stream in the LLM's
+own space did not change the far-context picture (flat range, delta 0). The idea helps the
+*previous-chunk* readout a little (the latent is "LLM-shaped"), not the carrying of far content.
+vLLM evaluation of this adapter failed twice (latent prompts exceed the chunk-sized
+`max_model_len`; the hidden-state hook captured nothing) - fixed below, re-run pending; the HF
+probe above is exact.
+
+Stage 2 (`runs/stage2_lora`, init from stage-1 LoRA at lr 3e-5, hierarchy lr 3e-4) at step
+1200: valchat_en 2.94 / valthink_en 2.54 - *worse* than D at the same step (2.77 / 2.42 at 1200
+in the mem run). The stage-1 LoRA, trained to read raw embeddings at the prefix, is being
+unlearned/overwritten as the converter output replaces them; the curriculum transfer is not
+free. Final numbers ~11:00 decide.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
