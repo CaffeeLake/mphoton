@@ -72,3 +72,21 @@ def test_conv_messages_keeps_explicit_reasoning():
     out = conv(ex)
     assert out[1] == {"role": "assistant", "content": "a", "reasoning_content": "r"}
     assert out[3] == {"role": "assistant", "content": "b", "reasoning_content": "t"}
+
+
+def test_export_paths_are_relative(tmp_path):
+    import torch
+    from photon.config import tiny_config
+    from photon.export import export_adapter, load_adapter
+    cfg = tiny_config()
+    run = tmp_path / "runs" / "r"; run.mkdir(parents=True)
+    cfg.save(run / "config.json")
+    torch.save({"model": {"start.0": torch.zeros(cfg.dims[1])}, "step": 1}, run / "last.pt")
+    base = tmp_path / "Base"; base.mkdir()
+    out = tmp_path / "models" / "a"
+    export_adapter(run, out, str(base), link_base=True)
+    meta = json.loads((out / "photon_config.json").read_text())
+    assert meta["base_model"] == "base" and meta["source_run"] == "../../runs/r"
+    assert os.readlink(out / "base") == "../../Base"
+    cfg2, w, m = load_adapter(out)
+    assert m["base_model"] == str(base.resolve())

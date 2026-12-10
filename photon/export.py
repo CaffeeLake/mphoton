@@ -38,10 +38,12 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
     lora = state["model"].pop("__lora__", None)
     weights = {k: v.to(dtype).contiguous() for k, v in state["model"].items() if not k.startswith("backbone.")}
     save_file(weights, str(out / "adapter.safetensors"), metadata={"format": "pt"})
-    base_abs = str(Path(base_model).resolve())
+    # Paths are stored relative to the adapter directory (portable; no machine-specific prefixes).
+    base_abs = Path(base_model).resolve()
+    base_rel = os.path.relpath(base_abs, out.resolve())
     meta = {"implementation": "mPHOTON (PHOTON-modoki); verification-only re-implementation, see LICENSE",
-            "photon": cfg.to_dict(), "base_model": base_abs, "step": state.get("step"),
-            "dtype": str(dtype).replace("torch.", ""), "source_run": str(run.resolve()),
+            "photon": cfg.to_dict(), "base_model": base_rel, "step": state.get("step"),
+            "dtype": str(dtype).replace("torch.", ""), "source_run": os.path.relpath(run.resolve(), out.resolve()),
             "n_params": sum(v.numel() for v in weights.values())}
     if lora:
         # PEFT-format LoRA for the LLM's attention projections (served by vLLM's Inkling2 LoRA support)
@@ -49,7 +51,7 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
         save_file({k: v.to(torch.bfloat16).contiguous() for k, v in lora.items()}, str(ldir / "adapter_model.safetensors"),
                   metadata={"format": "pt"})
         (ldir / "adapter_config.json").write_text(json.dumps({
-            "peft_type": "LORA", "task_type": "CAUSAL_LM", "base_model_name_or_path": base_abs,
+            "peft_type": "LORA", "task_type": "CAUSAL_LM", "base_model_name_or_path": os.path.relpath(base_abs, (out / "lora").resolve()),
             "r": cfg.lora_rank, "lora_alpha": cfg.lora_alpha, "lora_dropout": 0.0, "bias": "none",
             "fan_in_fan_out": False, "init_lora_weights": True, "use_rslora": False,
             "target_modules": ["wq_du", "wk_dv", "wv_dv", "wo_ud"], "modules_to_save": None,
@@ -61,7 +63,7 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
         link = out / "base"
         if link.is_symlink() or link.exists():
             link.unlink()
-        os.symlink(base_abs, link)
+        os.symlink(base_rel, link)                 # relative symlink
         meta["base_model"] = "base"
         (out / "photon_config.json").write_text(json.dumps(meta, indent=2))
     return out
