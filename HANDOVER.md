@@ -383,6 +383,40 @@ layers so the stream speaks the LLM's language; (ii) a two-stage curriculum that
 the token decoder (LoRA) to read *un-compressed* previous-chunk embeddings as prefix, then
 tightens the bottleneck; (iii) much longer training.
 
+## 3m. Curriculum stage 1 (12-10) and what the kiyo2010 re-implementation tells us
+
+**Stage 1** (`--raw-prefix`: prefix = previous chunk's 16 raw embeddings, hierarchy bypassed,
+LoRA r=32 only): eval at step 100 valchat_en **1.73** / valthink_en 1.53 / val_en 2.99 vs 2.73 /
+2.26 / 4.04 for the best hierarchy run (D). So the frozen LLM + attention LoRA *can* read a
+previous chunk through the prefix position when it is uncompressed - the 1-nat gap between D and
+stage 1 is what the compression path (chunker -> F1 -> F2 -> G2 -> converter) loses. The first
+run diverged to NaN at step ~130 (lr 3e-4, LoRA matmul under bf16 autocast); rerun with the
+LoRA path in fp32 outside autocast, lr 1e-4, NaN guard and `best.pt` (`runs/stage1_lora`).
+
+**kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver** (read for design, no code reused; details from
+an explore pass over the repo at alpha 1.2.2):
+- Not a multi-level hierarchy: one level, ~0.9M parameters (softmax-pooled embedding means +
+  rank-16 corrections), and the **frozen LLM itself is both the coarse encoder** (run over chunk
+  latents as inputs_embeds) **and the local decoder**. Prefix = gate x coarse-hidden + low-rank
+  expansion, 16 rows for Inkling. Trained 8-112 steps on ~10 synthetic needle examples with
+  next-token CE + KL to the full-context teacher. README: "No long-context accuracy improvement
+  has been demonstrated"; their own ablation checks whether zero latents do as well.
+- **The needle results in the note.com articles come from a lexical retriever**, not from the
+  hierarchy: at every chunk rollover an IDF-weighted term-overlap search over the original
+  prompt tokens copies up to ~3 matching lines (<= 4 x 32 tokens) plus the question verbatim
+  into the local decoder's KV. That explains "single-key retrieval 100%, similar-key / summary /
+  aggregation 0%" exactly (lexical match works, anything needing the latent does not).
+- Their later research track (PHOTON-Adapter) moves to ICAE/gisting-style compression with LoRA
+  on the encoder pass and a staged curriculum (hidden-state MSE -> autoencoding -> QA) - the
+  same direction as our stage 1/2, independently arrived at; it is Qwen-0.5B only and unwired.
+
+Ideas adopted from it (re-implemented, not copied): (a) zero-prefix / zero-summary ablation as
+a standard diagnostic (our `diag_prefix.py` "start" condition already is that); (b) the frozen
+LLM as the coarse encoder is worth a try for mPHOTON's F^(2) replacement - it makes the latent
+stream speak the LLM's language for free (idea (i) of 3l, without new weights); (c) a retrieval
+side channel is a legitimate *engineering* addition for exact-match needs, but it is not PHOTON
+and would have to be labelled as such; not planned.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

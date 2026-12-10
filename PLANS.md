@@ -104,7 +104,11 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [x] D `ink16x4_r16_lora` (LoRA r=32 on attention + memory loss): chat loss slightly better,
   far context unchanged (HANDOVER 3k). Export `models/mphoton-ink16x4-r16-lora` (with PEFT LoRA,
   vLLM-servable).
-- [ ] Decide: continue (ideas in HANDOVER 3l) or conclude the verification.
+- [~] (ii) curriculum: stage 1 (raw previous-chunk prefix + LoRA) shows the LLM reads an
+  uncompressed prefix (valchat 1.73 vs 2.73) - HANDOVER 3m. Rerun after NaN; then stage 2:
+  init from stage-1 LoRA, switch to converter output, train hierarchy (+LoRA at low lr).
+- [ ] Reviewed kiyo2010's re-implementation (HANDOVER 3m): their needle results are a lexical
+  retrieval side channel; adopt the "frozen LLM as coarse encoder" idea as a later variant.
 
 ## 4c. Long-context evaluation (user request 12-07)
 
