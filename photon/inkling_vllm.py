@@ -10,8 +10,9 @@ followed by the already-known tokens of the chunk as ids; the engine then decode
 Prefix caching is disabled: cached blocks are keyed by token ids and the
 placeholder ids under the embedding rows would alias.
 
-``logits``/``decode_step`` are not available; drive the model with
-``PhotonModel.generate(..., chunked=True)``.
+``logits`` is not available and ``decode``/``decode_step`` serve only the ``llm_encoder`` path
+(latent rows in, final hidden states out); token-level decoding goes through ``generate_chunk``.
+Drive the model with ``PhotonModel.generate(..., chunked=True)`` or ``PhotonEngine``.
 """
 
 from __future__ import annotations

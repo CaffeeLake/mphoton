@@ -346,6 +346,7 @@ class PhotonModel(nn.Module):
 
     def _start_token_chunk(self, state: GenState, prefix: torch.Tensor, known: torch.Tensor) -> torch.Tensor:
         """Open a token chunk on the backbone; returns logits for the next token."""
+        assert hasattr(self.backbone, "logits"), "token-level stepping needs a backbone with logits(); use chunked=True"
         cache = self.backbone.new_cache()
         emb = prefix
         if known.shape[1] > 0:
