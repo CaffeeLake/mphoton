@@ -188,6 +188,15 @@ on top of vLLM's own `LLMEngine`.
   chunk `s`, linear heads must reconstruct the chunker summaries `A^(1)_{s-k}` (cosine distance).
   Added after the diagnosis in HANDOVER 3i: with a frozen LLM the token loss only rewards the
   previous chunk, and the hierarchy learned exactly that; this term pays for carrying far content.
+- **Prefix curriculum** (`--raw-prefix`; `--anneal-prefix START,END`): stage 1 trains only a LoRA
+  on the LLM's attention with the previous chunk's *raw* embeddings as the prefix (no compression),
+  proving the decoder can read a prefix at all; the anneal then blends `(1-λ)·raw + λ·converter`
+  with λ ramped 0→1 over training so the readout is never asked to jump from uncompressed to
+  compressed input. Inference always uses the converter (λ=1).
+- **LoRA on the token decoder's attention** (`--lora-rank`): exported in PEFT format, served by
+  vLLM's Inkling2 LoRA support with the NVFP4 base packed.
+- **Frozen LLM as top-level context encoder** (`--llm-encoder`): the chunk latents are run through
+  the LLM itself (as input embeddings) so the coarse stream lives in its representation space.
 - **Mid-layer encoder input** (`--encoder-layers 6`): `X^(0)` is the LLM's hidden state after its
   six pre-loop layers instead of the token embedding (HF backbone only).
 - Chat-only training with assistant masks, self-distilled targets, synthetic retrieval tasks.

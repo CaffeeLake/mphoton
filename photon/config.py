@@ -70,6 +70,10 @@ class PhotonConfig:
     # previous chunk* (requires R_1 == C_1); the hierarchy is bypassed and only the LoRA learns to read
     # chunk content from the prefix position. Stage 2 switches back to the converter output.
     raw_prefix: bool = False
+    # curriculum "anneal" (mPHOTON addition): during training the level-1 prefix is
+    # (1 - lam) * raw previous-chunk embeddings + lam * converter(latent), with lam ramped 0 -> 1 by
+    # train.py (``PhotonModel.prefix_blend``). Requires R_1 == C_1. Inference always uses lam = 1.
+    anneal_prefix: bool = False
     # top-level context encoder F^(L) = the frozen LLM itself, run over the chunk latents as input
     # embeddings (idea taken from kiyo2010's re-implementation, re-implemented): requires
     # dims[L] == backbone.dim; the latent stream then lives in the LLM's own representation space.

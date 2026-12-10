@@ -231,3 +231,32 @@ def test_llm_encoder_variant():
         assert state.cache_bytes(model)["encoder"] > 0
     # the top-level cache holds one entry per meta-context
     assert state.enc_caches[2].seq_len == (T - 1) // cfg.meta_context
+
+
+def test_anneal_prefix_blend():
+    """lam=0 equals the raw-prefix stage, lam=1 equals the normal path; eval mode always uses the converter."""
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    cfg.prefix_lens[0] = cfg.chunk_sizes[0]
+    bb = ScratchBackbone(cfg, cfg.token_decoder)
+    T = cfg.meta_context * 2
+    ids = torch.randint(0, cfg.vocab_size, (1, T))
+    cfg.anneal_prefix = True
+    model = PhotonModel(cfg, bb).train()
+    model.prefix_blend = 0.0
+    lam0 = model(ids, return_logits=True).logits
+    cfg_raw = tiny_config(L=2); cfg_raw.prefix_lens[0] = cfg_raw.chunk_sizes[0]; cfg_raw.raw_prefix = True
+    raw_model = PhotonModel(cfg_raw, bb).train()
+    raw = raw_model(ids, return_logits=True).logits
+    assert torch.allclose(lam0, raw, atol=1e-5)
+    model.prefix_blend = 1.0
+    lam1 = model(ids, return_logits=True).logits
+    model.eval(); model.prefix_blend = 0.0                 # eval ignores the blend
+    ev = model(ids, return_logits=True).logits
+    assert torch.allclose(lam1, ev, atol=1e-5)
+    model.train(); model.prefix_blend = 0.5
+    mid = model(ids, return_logits=True).logits
+    assert not torch.allclose(mid, lam0, atol=1e-4) and not torch.allclose(mid, lam1, atol=1e-4)
+    # the hierarchy receives gradient at lam=0.5
+    model.zero_grad(); model(ids).loss.backward()
+    assert model.converter(1).proj.weight.grad is not None and model.converter(1).proj.weight.grad.abs().sum() > 0

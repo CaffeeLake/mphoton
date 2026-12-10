@@ -69,6 +69,7 @@ def build(args):
         cfg.encoder_layers = args.encoder_layers
         cfg.lora_rank, cfg.lora_alpha = args.lora_rank, (args.lora_alpha or args.lora_rank)
         cfg.raw_prefix = args.raw_prefix
+        cfg.anneal_prefix = args.anneal_prefix is not None
         cfg.llm_encoder = args.llm_encoder
     model = PhotonModel(cfg, backbone)
     return cfg, model
@@ -120,6 +121,9 @@ def main():
     ap.add_argument("--lora-alpha", type=float, default=None)
     ap.add_argument("--lora-lr", type=float, default=None, help="learning rate for LoRA params (default: --lr)")
     ap.add_argument("--raw-prefix", action="store_true", help="curriculum stage 1: prefix = previous chunk embeddings, LoRA only")
+    ap.add_argument("--anneal-prefix", default=None,
+                    help="curriculum anneal 'START,END': prefix = (1-lam)*raw prev-chunk + lam*converter, lam ramps 0->1 "
+                         "linearly between steps START and END (R_1 == C_1); after END pure converter")
     ap.add_argument("--init-from", default=None, help="checkpoint (.pt) whose hierarchy/LoRA weights initialise this run")
     ap.add_argument("--llm-encoder", action="store_true", help="F^(L) = the frozen LLM over chunk latents (dims[L] = LLM width)")
     ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
@@ -236,6 +240,9 @@ def main():
         batch, mask = batch[0].to(device), batch[1].to(device)
         for g in opt.param_groups:
             g["lr"] = lr_at(step) * g.get("lr_scale", 1.0)
+        if args.anneal_prefix:
+            a0, a1 = (int(x) for x in args.anneal_prefix.split(","))
+            model.prefix_blend = min(1.0, max(0.0, (step - a0) / max(1, a1 - a0)))
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
             res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask)
         if not torch.isfinite(res.loss):
@@ -264,7 +271,7 @@ def main():
             rec = {f"rec{l}": v.item() for l, v in res.rec_per_level.items()}
             rec.update({f"mem{k}": v.item() for k, v in res.mem_per_lag.items()})
             entry = {"step": step, "loss": res.loss.item(), "token_loss": res.token_loss.item(),
-                     "rec_loss": res.rec_loss.item(), "mem_loss": res.mem_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
+                     "rec_loss": res.rec_loss.item(), "mem_loss": res.mem_loss.item(), "prefix_blend": model.prefix_blend, **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
                      "sec_per_step": dt / (args.log_every if step > 1 else 1),
                      "mem_avail_gib": mem_available_gib(),
                      "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0,

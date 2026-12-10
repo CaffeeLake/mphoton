@@ -92,6 +92,7 @@ class PhotonModel(nn.Module):
         self.start = nn.ParameterList(nn.Parameter(torch.zeros(D[l + 1])) for l in range(L))
         for p in self.start:
             nn.init.normal_(p, std=0.02)
+        self.prefix_blend: float = 1.0          # anneal_prefix: weight of the converter output (training only)
         self.mem_heads = nn.ModuleDict({str(k): nn.Linear(D[1], D[1], bias=True) for k in cfg.mem_lags})
         for h in self.mem_heads.values():
             nn.init.normal_(h.weight, std=0.02); nn.init.zeros_(h.bias)
@@ -219,13 +220,20 @@ class PhotonModel(nn.Module):
         cond1 = self.shifted_cond(1, Xhat[1] if self.L > 1 else X[1])
         emb_dec = self.backbone.decoder_embed(input_ids)
         R1, C1 = self.R(1), self.C(1)
-        if getattr(cfg, "raw_prefix", False):
-            # stage 1: prefix = previous chunk's embeddings (zeros for the first chunk)
-            assert R1 == C1, "raw_prefix needs R_1 == C_1"
+        raw_mode = getattr(cfg, "raw_prefix", False)
+        anneal = getattr(cfg, "anneal_prefix", False) and self.training and self.prefix_blend < 1.0
+        if raw_mode or anneal:
+            assert R1 == C1, "raw_prefix / anneal_prefix need R_1 == C_1"
             prev = emb_dec.view(B, -1, C1, emb_dec.shape[-1])
-            prefix = torch.cat([torch.zeros_like(prev[:, :1]), prev[:, :-1]], dim=1)      # (B, M1, C1, dim)
+            raw = torch.cat([torch.zeros_like(prev[:, :1]), prev[:, :-1]], dim=1)         # (B, M1, C1, dim)
+            if raw_mode:
+                prefix = raw
+                rec = {}                                                                 # hierarchy unused
+            else:
+                conv = self.converter(1)(cond1).to(raw.dtype)                            # (B, M1, R1, dim)
+                lam = self.prefix_blend
+                prefix = (1.0 - lam) * raw + lam * conv
             windows = torch.cat([prefix, prev], dim=2).view(B * prev.shape[1], 2 * C1, -1)
-            rec = {}                                                                     # hierarchy unused
         mem: dict[int, torch.Tensor] = {}
         if self.mem_heads and cfg.beta > 0:
             # cond1[:, s] conditions chunk s and is derived from chunks < s; it must recall A^(1)_{s-k}
@@ -235,7 +243,7 @@ class PhotonModel(nn.Module):
                     pred = head(cond1[:, k:].float())
                     target = A[1][:, :-k].float().detach()
                     mem[k] = (1.0 - F.cosine_similarity(pred, target, dim=-1)).mean()
-        if not getattr(cfg, "raw_prefix", False):
+        if not (raw_mode or anneal):
             windows = self.token_windows(cond1, emb_dec)                    # (B*M1, R1+C1, dim)
         targets = input_ids.reshape(-1, C1)                                 # (B*M1, C1)
         mask = None if loss_mask is None else loss_mask.to(torch.bool).view(-1, C1)
