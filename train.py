@@ -41,13 +41,18 @@ def make_config(args, backbone_dim: int, enc_dim: int, vocab: int) -> PhotonConf
     L = len(chunks)
     tf = lambda: TransformerConfig(dim=args.dim, n_layers=args.layers, n_heads=args.dim // 128)
     dims = [enc_dim] + [args.dim] * L
+    lvl = (args.llm_encoder_level or L) if args.llm_encoder else None
     if args.llm_encoder:
-        dims[L] = backbone_dim                                   # top stream in the LLM's space
+        dims[lvl] = backbone_dim                                 # that stream lives in the LLM's space
     encs = [tf() for _ in range(L)]
+    decs = [tf() for _ in range(L - 1)]
     if args.llm_encoder:
-        encs[L - 1] = TransformerConfig(dim=backbone_dim, n_layers=0, n_heads=1)   # placeholder: the LLM is F^(L)
+        encs[lvl - 1] = TransformerConfig(dim=backbone_dim, n_layers=0, n_heads=1)   # placeholder: the LLM is F^(lvl)
+        # G^(l) for l >= 2 operates in the level-(l-1) latent space; the one above the LLM level must match its width
+        if lvl < L:
+            decs[lvl - 1] = TransformerConfig(dim=backbone_dim, n_layers=args.layers, n_heads=backbone_dim // 128)
     cfg = PhotonConfig(chunk_sizes=chunks, prefix_lens=prefix, dims=dims,
-                       encoder=encs, decoder=[tf() for _ in range(L - 1)],
+                       encoder=encs, decoder=decs,
                        decoder_dim=backbone_dim, alpha=args.alpha, vocab_size=vocab,
                        mem_lags=[int(k) for k in args.mem_lags.split(",") if k], beta=args.beta,
                        token_decoder=TransformerConfig(dim=backbone_dim, n_layers=args.tok_layers,
@@ -71,6 +76,7 @@ def build(args):
         cfg.raw_prefix = args.raw_prefix
         cfg.anneal_prefix = args.anneal_prefix is not None
         cfg.llm_encoder = args.llm_encoder
+        cfg.llm_encoder_level, cfg.llm_encoder_layers = args.llm_encoder_level, args.llm_encoder_layers
     model = PhotonModel(cfg, backbone)
     return cfg, model
 
@@ -125,7 +131,9 @@ def main():
                     help="curriculum anneal 'START,END': prefix = (1-lam)*raw prev-chunk + lam*converter, lam ramps 0->1 "
                          "linearly between steps START and END (R_1 == C_1); after END pure converter")
     ap.add_argument("--init-from", default=None, help="checkpoint (.pt) whose hierarchy/LoRA weights initialise this run")
-    ap.add_argument("--llm-encoder", action="store_true", help="F^(L) = the frozen LLM over chunk latents (dims[L] = LLM width)")
+    ap.add_argument("--llm-encoder", action="store_true", help="F^(level) = the frozen LLM over chunk latents (dims[level] = LLM width)")
+    ap.add_argument("--llm-encoder-level", type=int, default=0, help="which level's encoder is the LLM (0 = top)")
+    ap.add_argument("--llm-encoder-layers", type=int, default=0, help="0 = whole LLM (vLLM-servable); N = first N pre-loop layers (HF only)")
     ap.add_argument("--encoder-layers", type=int, default=0, help="X^(0) = LLM hidden after N pre-loop layers (0 = embedding)")
     ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=4)

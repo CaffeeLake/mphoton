@@ -260,3 +260,32 @@ def test_anneal_prefix_blend():
     # the hierarchy receives gradient at lam=0.5
     model.zero_grad(); model(ids).loss.backward()
     assert model.converter(1).proj.weight.grad is not None and model.converter(1).proj.weight.grad.abs().sum() > 0
+
+
+def test_llm_encoder_level1_variant():
+    """F^(1) = the backbone (level below the top): streamed == teacher-forced, both modes."""
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    from photon.config import TransformerConfig
+    cfg.dims[1] = cfg.decoder_dim; cfg.llm_encoder = True; cfg.llm_encoder_level = 1
+    cfg.encoder[0] = TransformerConfig(dim=cfg.decoder_dim, n_layers=0, n_heads=1)
+    cfg.decoder[0] = TransformerConfig(dim=cfg.decoder_dim, n_layers=1, n_heads=2, ffn_dim=64)   # G^(2) in level-1 space
+    cfg.validate()
+    model = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).eval()
+    from photon.backbone import LLMEncoder
+    assert isinstance(model.encoders[0], LLMEncoder) and not isinstance(model.encoders[1], LLMEncoder)
+    T = cfg.meta_context * 3
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    tf = model(ids, return_logits=True)
+    # teacher forcing feeds encoder-side states upward (= HierGen); RecGen deviates after the first
+    # top-level boundary by design, and with a wider latent the deviation exceeds the tolerance
+    P = cfg.chunk_sizes[0] + 1
+    state, logits = model.prefill(ids[:, :P], "hier")
+    assert torch.allclose(logits, tf.logits[:, P], atol=1e-4)
+    for t in range(P, T - 1):
+        logits = model.step(state, ids[:, t])
+        assert torch.allclose(logits, tf.logits[:, t + 1], atol=1e-4), t
+    state, logits = model.prefill(ids[:, :P], "rec")
+    for t in range(P, cfg.meta_context - 1):
+        logits = model.step(state, ids[:, t])
+        assert torch.allclose(logits, tf.logits[:, t + 1], atol=1e-4), ("rec", t)

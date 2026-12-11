@@ -100,10 +100,11 @@ class LLMEncoder(nn.Module):
     converters see a stable scale.
     """
 
-    def __init__(self, backbone: "Backbone"):
+    def __init__(self, backbone: "Backbone", n_layers: int = 0):
         super().__init__()
         from .layers import RMSNorm
         self.backbone = [backbone]                        # list: not a registered submodule
+        self.n_layers = n_layers                          # 0 = whole model; N = first N pre-loop layers
         self.in_norm = RMSNorm(backbone.dim)
         scale = backbone.decoder_embed_scale()
         with torch.no_grad():
@@ -117,13 +118,34 @@ class LLMEncoder(nn.Module):
     def cfg(self):
         return self
 
+    class _History:
+        """Cache for the partial-layer variant: no KV cache exists for a layer prefix, so the latent
+        history is kept and re-run (O(n^2) over a short latent stream)."""
+
+        def __init__(self):
+            self.latents = None
+
+        @property
+        def seq_len(self):
+            return 0 if self.latents is None else self.latents.shape[1]
+
+        def num_bytes(self):
+            return 0 if self.latents is None else self.latents.numel() * self.latents.element_size()
+
     def new_cache(self):
-        return self.backbone[0].new_cache()
+        return self._History() if self.n_layers > 0 else self.backbone[0].new_cache()
 
     def forward(self, x: torch.Tensor, cache=None) -> torch.Tensor:
         bb = self.backbone[0]
         emb = self.in_norm(x)
-        h = bb.decode_step(emb, cache) if cache is not None else bb.decode(emb)
+        if self.n_layers > 0:
+            if cache is not None:
+                cache.latents = emb if cache.latents is None else torch.cat([cache.latents, emb], 1)
+                h = bb.pre_loop_hidden(cache.latents, self.n_layers)[:, -emb.shape[1]:]
+            else:
+                h = bb.pre_loop_hidden(emb, self.n_layers)
+        else:
+            h = bb.decode_step(emb, cache) if cache is not None else bb.decode(emb)
         return self.out_norm(h.float()).to(x.dtype)
 
 

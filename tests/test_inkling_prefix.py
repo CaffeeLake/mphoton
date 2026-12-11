@@ -38,3 +38,22 @@ def test_pre_loop_hidden_matches_stock_forward():
     with torch.no_grad():
         got3 = bb.pre_loop_hidden(text.embed_tokens(ids), 3)
     assert got3.shape == got.shape and not torch.allclose(got3, got)
+
+
+def test_llm_encoder_partial_layers_history_cache():
+    """Partial-layer LLMEncoder: cached stepping == one-shot forward (tiny Inkling2Loop text model)."""
+    from photon.backbone import LLMEncoder
+    from photon.inkling_hf import InklingHFBackbone
+    text = tiny_text_model()
+    bb = InklingHFBackbone.__new__(InklingHFBackbone)
+    torch.nn.Module.__init__(bb)
+    bb.text, bb.model_dtype, bb.encoder_layers, bb.dim = text, torch.float32, 0, 64
+    bb.decoder_embed_scale = lambda: 1.0
+    enc = LLMEncoder(bb, n_layers=3)
+    x = torch.randn(2, 7, 64)
+    with torch.no_grad():
+        one = enc(x)
+        c = enc.new_cache()
+        a = enc(x[:, :4], c); b = enc(x[:, 4:], c)
+    assert torch.allclose(torch.cat([a, b], 1), one, atol=1e-4)
+    assert c.seq_len == 7 and c.num_bytes() > 0

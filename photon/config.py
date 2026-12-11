@@ -78,6 +78,11 @@ class PhotonConfig:
     # embeddings (idea taken from kiyo2010's re-implementation, re-implemented): requires
     # dims[L] == backbone.dim; the latent stream then lives in the LLM's own representation space.
     llm_encoder: bool = False
+    # generalisation (idea (i) of HANDOVER 3l): which level's F^(l) is the LLM (0 = llm_encoder's default,
+    # the top level) and how much of it: 0 = the whole frozen model (vLLM-servable through the
+    # hidden-state hook), N > 0 = only its first N pre-loop layers (HF backbone only).
+    llm_encoder_level: int = 0
+    llm_encoder_layers: int = 0
 
     # ------------------------------------------------------------------ helpers
     @property

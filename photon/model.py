@@ -81,8 +81,9 @@ class PhotonModel(nn.Module):
         self.chunkers = nn.ModuleList(Chunker(C[l], D[l], D[l + 1]) for l in range(L))
         encs = [CausalTransformer(cfg.encoder[l]) for l in range(L)]
         if getattr(cfg, "llm_encoder", False):
-            assert D[L] == backbone.dim, f"llm_encoder needs dims[L] == backbone.dim ({D[L]} vs {backbone.dim})"
-            encs[L - 1] = LLMEncoder(backbone)
+            lvl = getattr(cfg, "llm_encoder_level", 0) or L
+            assert D[lvl] == backbone.dim, f"llm_encoder needs dims[{lvl}] == backbone.dim ({D[lvl]} vs {backbone.dim})"
+            encs[lvl - 1] = LLMEncoder(backbone, n_layers=getattr(cfg, "llm_encoder_layers", 0))
         self.encoders = nn.ModuleList(encs)
         # U^(1) writes into the token-decoder space; U^(l>=2) into the level-(l-1) latent space
         convs = [Converter(D[1], backbone.dim, R[0], norm_init=backbone.decoder_embed_scale())]
