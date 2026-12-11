@@ -10,7 +10,7 @@ from photon.engine import GenParams, PhotonEngine
 from photon.data import load_corpus
 from photon.progress import Progress
 
-eng = PhotonEngine.from_adapter(sys.argv[1], max_num_seqs=64)
+eng = PhotonEngine.from_adapter(sys.argv[1], max_num_seqs=64, block_size=int(sys.argv[2]) if len(sys.argv) > 2 else None)
 tok = eng.tokenizer
 print("KV groups:", eng.backbone.kv_groups()[:2], "...; max_model_len", eng.llm_engine.model_config.max_model_len)
 
@@ -47,3 +47,4 @@ dt = time.time() - t0
 print(prog.line())
 print(f"32 seqs x 256 tokens: {n} tokens in {dt:.1f}s = {n/dt:.0f} tok/s; mean TTFT {sum(first.values())/len(first):.2f}s; "
       f"hierarchy KV/seq {eng.hierarchy_kv_bytes(list(eng.seqs)[-1])/2**20:.2f} MiB")
+print("timing:", eng.timing(), "| vLLM KV per token window:", eng.backbone.kv_bytes_for_sequence(eng.window) / 2**20, "MiB")

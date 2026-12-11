@@ -72,6 +72,8 @@ class PhotonEngine:
         self.sub_to_seq: dict[str, str] = {}
         self._ids = itertools.count()
         self.C1, self.R1 = model.C(1), model.R(1)
+        self.t_engine = self.t_hier = 0.0
+        self.n_steps = 0
         self.device = next(p for n, p in model.named_parameters() if not n.startswith("backbone.")).device
 
     # ------------------------------------------------------------------ setup
@@ -199,7 +201,12 @@ class PhotonEngine:
         if not self.llm_engine.has_unfinished_requests():
             return []
         events: list[tuple[str, list[int], bool]] = []
-        for out in self.llm_engine.step():
+        t0 = time.time()
+        outs = self.llm_engine.step()
+        self.t_engine += time.time() - t0
+        t0 = time.time()
+        progressed: list[tuple] = []
+        for out in outs:
             req_id = self.sub_to_seq.get(out.request_id)
             if req_id is None:
                 continue
@@ -211,8 +218,14 @@ class PhotonEngine:
                 if seq.t_first is None:
                     seq.t_first = time.time()
                 seq.generated.extend(new)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    self.model.push_tokens(seq.state, torch.tensor(new, dtype=torch.long, device=self.device)[None])
+            progressed.append((seq, new, out))
+        # hierarchy update for every sequence that produced tokens this step, batched where the states agree
+        todo = [(seq, new) for seq, new, _ in progressed if new]
+        if todo:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                self.model.push_tokens_many([s.state for s, _ in todo],
+                                            [torch.tensor(n, dtype=torch.long, device=self.device)[None] for _, n in todo])
+        for seq, new, out in progressed:
             if out.finished:
                 self.sub_to_seq.pop(out.request_id, None)
                 seq.sub_id = None
@@ -225,8 +238,15 @@ class PhotonEngine:
                 else:
                     self._start_chunk(seq)
             if new or seq.finished:
-                events.append((req_id, new, seq.finished))
+                events.append((seq.req_id, new, seq.finished))
+        self.t_hier += time.time() - t0
+        self.n_steps += 1
         return events
+
+    def timing(self) -> dict:
+        n = max(1, self.n_steps)
+        return {"steps": self.n_steps, "engine_ms_per_step": 1000 * self.t_engine / n,
+                "hierarchy_ms_per_step": 1000 * self.t_hier / n}
 
     def run(self, prompts: list[list[int]], params: GenParams | list[GenParams]) -> Iterator[tuple[str, list[int], bool]]:
         """Submit all prompts, then yield events until every sequence has finished."""

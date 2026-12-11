@@ -115,7 +115,10 @@ sum of `prompt + max_tokens` over live sequences; requests beyond it queue
 never fit gets 400. It also sizes vLLM's KV pool to one token window per
 admissible sequence (the LLM never holds more than `R_1 + C_1` tokens per
 sequence, so the pool is small: 36 MiB per live sequence). `--kv-cache-memory-gib`
-sets the pool explicitly instead. The hierarchy's own caches are plain torch
+sets the pool explicitly instead. `--kv-block-size 16` (default) makes vLLM's pages match the
+~20-token windows (vLLM's own 64-token pages waste ~3/4 of each window's KV); `/stats` reports
+`engine_ms_per_step` vs `hierarchy_ms_per_step` so the Python-side hierarchy cost is visible,
+and the engine batches the hierarchy updates of all sequences that produced tokens in a step. The hierarchy's own caches are plain torch
 tensors (F^(2): ~1 KiB per 64 context tokens per sequence) and are covered by
 the same token cap.
 

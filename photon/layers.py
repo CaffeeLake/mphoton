@@ -71,6 +71,24 @@ class KVCache:
     def num_bytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in self.keys + self.values if t is not None)
 
+    @staticmethod
+    def cat(caches: list["KVCache"]) -> "KVCache":
+        """Concatenate caches of equal seq_len along the batch dimension."""
+        out = KVCache(len(caches[0].keys))
+        for i in range(len(out.keys)):
+            if caches[0].keys[i] is not None:
+                out.keys[i] = torch.cat([c.keys[i] for c in caches], 0)
+                out.values[i] = torch.cat([c.values[i] for c in caches], 0)
+        return out
+
+    def split(self, sizes: list[int]) -> list["KVCache"]:
+        outs = [KVCache(len(self.keys)) for _ in sizes]
+        for i, (k, v) in enumerate(zip(self.keys, self.values)):
+            if k is not None:
+                for o, kk, vv in zip(outs, k.split(sizes, 0), v.split(sizes, 0)):
+                    o.keys[i], o.values[i] = kk, vv
+        return outs
+
     def select(self, index: torch.Tensor) -> "KVCache":
         """Reorder / subset the batch dimension (for beam-free batched decoding)."""
         out = KVCache(len(self.keys))

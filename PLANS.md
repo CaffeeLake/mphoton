@@ -80,8 +80,13 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   runs pre-loop layers 0..N-1 (N <= 6, cache-free, verified == stock forward on a tiny config);
   `train.py --encoder-layers`, recorded in the adapter config. HF-backbone only (vLLM has no
   partial forward; `PhotonEngine` refuses such adapters). [ ] train a run with it.
-- [ ] vLLM path: keep one engine request alive per sequence and append chunks
-  instead of one request per chunk (DE overhead); 16-token KV blocks.
+- [x] (code) efficiency, from the review: `--kv-block-size 16` default in the server (verify on GPU:
+  `scripts/smoke_engine.py <adapter> 16`); batched hierarchy updates across sequences finishing in
+  the same step (`PhotonModel.push_tokens_many`, grouped by state signature; test == individual);
+  per-step timing split engine / hierarchy in `/stats`. "One request per sequence" is not possible
+  in vLLM (a chunk's KV starts from a fresh prefix, and the engine has no append-to-finished API);
+  the per-chunk overhead is one prefill step per 16 tokens (~6%) plus the Python hierarchy time,
+  which the batching addresses.
 - [ ] Train the recursive loss at level 1 in the LLM's own space (requires the
   LLM final hidden state as target; skipped so far).
 

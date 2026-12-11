@@ -526,6 +526,88 @@ class PhotonModel(nn.Module):
                 a = self.chunker(1)(self.backbone.encoder_embed(chunk))
                 self._push_unit(state, 1, a)
 
+    # ------------------------------------- batched hierarchy update across sequences (engine)
+    @staticmethod
+    def _signature(state: GenState) -> tuple:
+        """States with equal signatures have identical cache lengths / pending counts and can be batched."""
+        return (state.mode, tuple(sorted(state.n_units.items())), tuple(len(v) for _, v in sorted(state.pending_xhat.items())),
+                tuple(sorted(state.enc_caches)), tuple(sorted(state.dec_caches)), len(state.tokens_in_chunk),
+                tuple(sorted(state.latest_xhat)))
+
+    @staticmethod
+    def _merge_states(states: list[GenState]) -> GenState:
+        """Stack B=1 states of equal signature into one batched state (tensors concatenated on dim 0)."""
+        s0 = states[0]
+        cat = lambda ts: torch.cat(ts, 0)
+        merged = GenState(
+            mode=s0.mode, B=sum(s.B for s in states),
+            enc_caches={l: (KVCache.cat([s.enc_caches[l] for s in states]) if isinstance(s0.enc_caches[l], KVCache)
+                            else None) for l in s0.enc_caches},
+            dec_caches={l: KVCache.cat([s.dec_caches[l] for s in states]) for l in s0.dec_caches},
+            latest_xhat={l: cat([s.latest_xhat[l] for s in states]) for l in s0.latest_xhat},
+            latest_x_top=cat([s.latest_x_top for s in states]),
+            pending_xhat={l: [cat([s.pending_xhat[l][i] for s in states]) for i in range(len(s0.pending_xhat[l]))] for l in s0.pending_xhat},
+            pending_x={l: [cat([s.pending_x[l][i] for s in states]) for i in range(len(s0.pending_x[l]))] for l in s0.pending_x},
+            n_units=dict(s0.n_units),
+            tokens_in_chunk=[cat([s.tokens_in_chunk[i] for s in states]) for i in range(len(s0.tokens_in_chunk))])
+        return merged
+
+    @staticmethod
+    def _unmerge_states(merged: GenState, states: list[GenState]) -> None:
+        """Write a batched state back into the individual states (in place)."""
+        sizes = [s.B for s in states]
+        for l, c in merged.enc_caches.items():
+            parts = c.split(sizes)
+            for s, p in zip(states, parts):
+                s.enc_caches[l] = p
+        for l, c in merged.dec_caches.items():
+            parts = c.split(sizes)
+            for s, p in zip(states, parts):
+                s.dec_caches[l] = p
+        for l, t in merged.latest_xhat.items():
+            for s, p in zip(states, t.split(sizes, 0)):
+                s.latest_xhat[l] = p
+        for s, p in zip(states, merged.latest_x_top.split(sizes, 0)):
+            s.latest_x_top = p
+        for l, lst in merged.pending_xhat.items():
+            for s in states:
+                s.pending_xhat[l] = []
+            for t in lst:
+                for s, p in zip(states, t.split(sizes, 0)):
+                    s.pending_xhat[l].append(p)
+        for l, lst in merged.pending_x.items():
+            for s in states:
+                s.pending_x[l] = []
+            for t in lst:
+                for s, p in zip(states, t.split(sizes, 0)):
+                    s.pending_x[l].append(p)
+        for s in states:
+            s.n_units = dict(merged.n_units)
+            s.tokens_in_chunk = []
+        for t in merged.tokens_in_chunk:
+            for s, p in zip(states, t.split(sizes, 0)):
+                s.tokens_in_chunk.append(p)
+
+    @torch.no_grad()
+    def push_tokens_many(self, states: list[GenState], ids: list[torch.Tensor]) -> None:
+        """``push_tokens`` for several B=1 sequences at once: sequences with equal signature *and* equal
+        number of new tokens are merged into one batched state for the hierarchy update (one set of
+        kernel launches instead of one per sequence), then split back. Order-independent result."""
+        groups: dict[tuple, list[int]] = {}
+        for i, (s, t) in enumerate(zip(states, ids)):
+            groups.setdefault(self._signature(s) + (t.shape[1],), []).append(i)
+        for idx in groups.values():
+            if len(idx) == 1 or any(not isinstance(c, KVCache) for c in states[idx[0]].enc_caches.values()):
+                for i in idx:
+                    self.push_tokens(states[i], ids[i])
+                continue
+            group = [states[i] for i in idx]
+            merged = self._merge_states(group)
+            self.push_tokens(merged, torch.cat([ids[i] for i in idx], 0))
+            self._unmerge_states(merged, group)
+            for s, i in zip(group, idx):
+                s.generated += ids[i].shape[1]          # push_tokens advanced the merged copy only
+
     # --------------------------------------------------------------- memory
     def kv_bytes(self, state: GenState) -> dict[str, int]:
         d = state.cache_bytes(self)

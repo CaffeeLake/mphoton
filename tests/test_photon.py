@@ -321,3 +321,29 @@ def test_signal_reshaping_terms():
     cfg.cf_gamma = 0.3
     sub = model(ids, window_fraction=0.5, generator=torch.Generator().manual_seed(0), teacher=(t_ids, t_lp))
     assert torch.isfinite(sub.loss)
+
+
+def test_push_tokens_many_matches_individual():
+    """Batched hierarchy update over several B=1 sequences == individual updates (both modes)."""
+    cfg, model = make(2)
+    C1 = cfg.chunk_sizes[0]
+    for mode in ("rec", "hier"):
+        prompts = [torch.randint(0, cfg.vocab_size, (1, n)) for n in (5, 5, 5, 9)]   # three share a signature
+        ref_states = [model.init_state(p, mode) for p in prompts]
+        bat_states = [model.init_state(p, mode) for p in prompts]
+        for _ in range(3):                                                           # several chunk closes
+            new = [torch.randint(0, cfg.vocab_size, (1, C1)) for _ in prompts]
+            for s, n in zip(ref_states, new):
+                model.push_tokens(s, n)
+            model.push_tokens_many(bat_states, new)
+            for a, b in zip(ref_states, bat_states):
+                assert a.n_units == b.n_units and a.generated == b.generated
+                assert torch.allclose(model.token_prefix(a), model.token_prefix(b), atol=1e-5)
+                assert torch.allclose(a.latest_x_top, b.latest_x_top, atol=1e-5)
+                for l in a.enc_caches:
+                    assert a.enc_caches[l].seq_len == b.enc_caches[l].seq_len
+        # after the loop, generating from both gives identical tokens
+        for a, b in zip(ref_states, bat_states):
+            ga = model.backbone.generate_chunk(model.token_prefix(a), model.open_chunk_tokens(a), 4)
+            gb = model.backbone.generate_chunk(model.token_prefix(b), model.open_chunk_tokens(b), 4)
+            assert torch.equal(ga, gb)
