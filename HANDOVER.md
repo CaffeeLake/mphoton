@@ -453,6 +453,23 @@ in the mem run). The stage-1 LoRA, trained to read raw embeddings at the prefix,
 unlearned/overwritten as the converter output replaces them; the curriculum transfer is not
 free. Final numbers ~11:00 decide.
 
+## 3o. Stage 2 final and the anneal run (12-11)
+
+**Stage 2** (`runs/stage2_lora`: hierarchy from scratch + LoRA initialised from stage 1 at lr 3e-5):
+valchat_en 2.753 / valthink_en 2.304, range val_en 3.575 / 3.565 (K=128 / 2048), delta 0.000,
+RULER 0.00, mem cos-dist 0.31 / 0.42. Identical to D (2.727 / 2.257) within noise - the stage-1
+LoRA brought nothing once the prefix became the converter output. Chat-val was *worse* than D
+during the first half (3.10 at step 200 vs 2.77) and only caught up by the end, i.e. the LoRA
+first had to unlearn the raw-embedding readout.
+
+**Anneal** (`runs/anneal_lora`, λ 0->1 over steps 0-1500, running; ETA 18:45): the eval loss
+is a mixture during the ramp and not comparable with other runs until step 1500. Training
+token loss at λ=0.67 (step 1000) is 1.35 - the blend is still carrying the raw embeddings - and
+the eval (λ=1 always) sits at 3.65. After the ramp: step 1600 valchat 3.11 -> step 2000 3.04,
+still above D's 2.73 at the same step with 1000 steps of pure-converter training left. The
+early signal is that once the raw component is gone the model is where the other runs are;
+final probe at ~19:30.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
