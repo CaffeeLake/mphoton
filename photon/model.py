@@ -42,6 +42,8 @@ class PhotonOutput:
     logits: torch.Tensor | None = None
     mem_loss: torch.Tensor | None = None
     mem_per_lag: dict[int, torch.Tensor] = field(default_factory=dict)
+    cf_loss: torch.Tensor | None = None
+    kl_loss: torch.Tensor | None = None
 
 
 @dataclass
@@ -184,7 +186,7 @@ class PhotonModel(nn.Module):
     # --------------------------------------------------------------- training
     def forward(self, input_ids: torch.Tensor, return_logits: bool = False,
                 window_fraction: float = 1.0, generator: torch.Generator | None = None,
-                loss_mask: torch.Tensor | None = None) -> PhotonOutput:
+                loss_mask: torch.Tensor | None = None, teacher: tuple[torch.Tensor, torch.Tensor] | None = None) -> PhotonOutput:
         """Teacher-forced forward over (B, T) tokens, T a multiple of prod(C).
 
         Every token is predicted from the hierarchy (the first token of each
@@ -195,6 +197,9 @@ class PhotonModel(nn.Module):
         loss (e.g. assistant turns of a chat). The hierarchy still encodes every
         token. With ``window_fraction < 1`` windows without any masked-in token
         are never sampled.
+
+        ``teacher`` = (top-k token ids (B, T, k), their log-probs (B, T, k)) of the full-context vanilla
+        model for the same tokens, used by the KL term when ``cfg.kl_weight > 0``.
 
         ``window_fraction < 1`` runs the token decoder on a random subset of the
         level-1 windows only (the hierarchy above is still computed for the
@@ -246,34 +251,64 @@ class PhotonModel(nn.Module):
                     mem[k] = (1.0 - F.cosine_similarity(pred, target, dim=-1)).mean()
         if not (raw_mode or anneal):
             windows = self.token_windows(cond1, emb_dec)                    # (B*M1, R1+C1, dim)
+        n_win_all = windows.shape[0]
         targets = input_ids.reshape(-1, C1)                                 # (B*M1, C1)
         mask = None if loss_mask is None else loss_mask.to(torch.bool).view(-1, C1)
+        keep = None
         if window_fraction < 1.0:
             assert not return_logits
-            n_win = windows.shape[0]
-            eligible = torch.arange(n_win, device="cpu") if mask is None else mask.any(1).nonzero().flatten().cpu()
-            n_keep = max(1, min(len(eligible), int(round(n_win * window_fraction))))
+            eligible = torch.arange(n_win_all, device="cpu") if mask is None else mask.any(1).nonzero().flatten().cpu()
+            n_keep = max(1, min(len(eligible), int(round(n_win_all * window_fraction))))
             perm = torch.randperm(len(eligible), generator=generator)[:n_keep]
             keep = eligible[perm].to(windows.device)
             windows, targets = windows[keep], targets[keep]
             if mask is not None:
                 mask = mask[keep]
+        # --- counterfactual negatives: same token windows, wrong latent (another sequence's cond1) ---
+        cf = getattr(cfg, "cf_gamma", 0.0) > 0 and self.training and not raw_mode and B > 1
+        n_true = windows.shape[0]
+        if cf:
+            cf_cond = cond1.roll(1, dims=0)                                 # latents of the previous sequence
+            cf_windows = self.token_windows(cf_cond, emb_dec)
+            if keep is not None:
+                cf_windows = cf_windows[keep]
+            windows = torch.cat([windows, cf_windows], 0)
         hidden = self.backbone.decode(windows)
         pred = hidden[:, R1 - 1: R1 + C1 - 1, :]                            # predicts the C1 chunk tokens
-        logits = self.backbone.logits(pred)                                 # (N, C1, V) fp32
-        if mask is None:
-            token_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
-        else:
-            per_tok = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), reduction="none")
-            m = mask.reshape(-1).float()
-            token_loss = (per_tok * m).sum() / m.sum().clamp_min(1.0)
+        logits = self.backbone.logits(pred)                                 # (N[+N], C1, V) fp32
+        V = logits.shape[-1]
+        per_tok = F.cross_entropy(logits.reshape(-1, V), targets.repeat(2 if cf else 1, 1).reshape(-1),
+                                  reduction="none").view(-1, C1)
+        per_true = per_tok[:n_true]
+        w = torch.ones(C1, device=per_tok.device)
+        if getattr(cfg, "pos_weight", 0.0) > 0:
+            w = w + cfg.pos_weight * torch.exp(-torch.arange(C1, device=w.device).float() / cfg.pos_tau)
+        m = torch.ones_like(per_true) if mask is None else mask.float()
+        mw = m * w
+        token_loss = (per_true * mw).sum() / mw.sum().clamp_min(1.0)
+        cf_loss = logits.new_zeros(())
+        if cf:
+            gap = per_tok[n_true:] - per_true.detach()                      # wrong-latent CE minus true CE
+            cf_loss = (F.relu(cfg.cf_margin - gap) * mw).sum() / mw.sum().clamp_min(1.0)
+        kl_loss = logits.new_zeros(())
+        if teacher is not None and getattr(cfg, "kl_weight", 0.0) > 0:
+            t_ids, t_lp = teacher                                           # (B, T, k)
+            t_ids = t_ids.reshape(-1, C1, t_ids.shape[-1]); t_lp = t_lp.reshape(-1, C1, t_lp.shape[-1])
+            if keep is not None:
+                t_ids, t_lp = t_ids[keep], t_lp[keep]
+            s_lp = torch.log_softmax(logits[:n_true].float(), -1).gather(-1, t_ids.long())   # (N, C1, k)
+            t_p = t_lp.float().exp()
+            kl_tok = (t_p * (t_lp.float() - s_lp)).sum(-1)                  # KL over the teacher's top-k support
+            kl_loss = (kl_tok * mw).sum() / mw.sum().clamp_min(1.0)
         if return_logits:
-            logits = logits.view(B, T, -1)
+            logits = logits[:n_true].view(B, T, -1)
         rec_loss = sum(rec.values()) if rec else logits.new_zeros(())
         mem_loss = (sum(mem.values()) / len(mem)) if mem else logits.new_zeros(())
-        loss = token_loss + cfg.alpha * rec_loss + cfg.beta * mem_loss
+        loss = (token_loss + cfg.alpha * rec_loss + cfg.beta * mem_loss
+                + getattr(cfg, "cf_gamma", 0.0) * cf_loss + getattr(cfg, "kl_weight", 0.0) * kl_loss)
         return PhotonOutput(loss=loss, token_loss=token_loss, rec_loss=rec_loss, rec_per_level=rec,
-                            logits=logits if return_logits else None, mem_loss=mem_loss, mem_per_lag=mem)
+                            logits=logits if return_logits else None, mem_loss=mem_loss, mem_per_lag=mem,
+                            cf_loss=cf_loss, kl_loss=kl_loss)
 
     # ------------------------------------------------------------- generation
     @torch.no_grad()

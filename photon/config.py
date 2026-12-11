@@ -74,6 +74,20 @@ class PhotonConfig:
     # (1 - lam) * raw previous-chunk embeddings + lam * converter(latent), with lam ramped 0 -> 1 by
     # train.py (``PhotonModel.prefix_blend``). Requires R_1 == C_1. Inference always uses lam = 1.
     anneal_prefix: bool = False
+    # --- training-signal reshaping (mPHOTON additions, 12-12; none affects inference) ---
+    # position weights inside a chunk: token j gets weight 1 + pos_weight * exp(-j / pos_tau); the first
+    # tokens of a chunk are the ones that depend on the prefix (HANDOVER 3i), so they carry the gradient
+    # that teaches the decoder to read it
+    pos_weight: float = 0.0
+    pos_tau: float = 2.0
+    # counterfactual negatives: the same windows are decoded once more with a *wrong* level-1 latent
+    # (latents of another sequence in the batch); the loss adds gamma * max(0, margin - (CE_wrong - CE_true))
+    # per token, so the decoder is pushed to depend on the latent's content rather than on the tokens alone
+    cf_gamma: float = 0.0
+    cf_margin: float = 1.0
+    # KL distillation towards the full-context vanilla model: kl_weight * KL(teacher || student) over the
+    # teacher's cached top-k next-token distribution (data.py teacher cache); zero = off
+    kl_weight: float = 0.0
     # top-level context encoder F^(L) = the frozen LLM itself, run over the chunk latents as input
     # embeddings (idea taken from kiyo2010's re-implementation, re-implemented): requires
     # dims[L] == backbone.dim; the latent stream then lives in the LLM's own representation space.

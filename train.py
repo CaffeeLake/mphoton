@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 
 from photon.backbone import ScratchBackbone
 from photon.config import PhotonConfig, TransformerConfig
-from photon.data import ChatDataset, MixedDataset, PackedDataset, collate, collate_masked
+from photon.data import ChatDataset, MixedDataset, MixedTeacherDataset, PackedDataset, collate, collate_masked, collate_teacher
 from photon.model import PhotonModel
 from photon.progress import Progress
 
@@ -74,6 +74,8 @@ def build(args):
         cfg.encoder_layers = args.encoder_layers
         cfg.lora_rank, cfg.lora_alpha = args.lora_rank, (args.lora_alpha or args.lora_rank)
         cfg.raw_prefix = args.raw_prefix
+        cfg.pos_weight, cfg.pos_tau = args.pos_weight, args.pos_tau
+        cfg.cf_gamma, cfg.cf_margin, cfg.kl_weight = args.cf_gamma, args.cf_margin, args.kl_weight
         cfg.anneal_prefix = args.anneal_prefix is not None
         cfg.llm_encoder = args.llm_encoder
         cfg.llm_encoder_level, cfg.llm_encoder_layers = args.llm_encoder_level, args.llm_encoder_layers
@@ -126,6 +128,11 @@ def main():
     ap.add_argument("--lora-rank", type=int, default=0, help="LoRA on the LLM's attention projections (0 = frozen)")
     ap.add_argument("--lora-alpha", type=float, default=None)
     ap.add_argument("--lora-lr", type=float, default=None, help="learning rate for LoRA params (default: --lr)")
+    ap.add_argument("--pos-weight", type=float, default=0.0, help="extra loss weight on the first tokens of a chunk (1 + w*exp(-j/tau))")
+    ap.add_argument("--pos-tau", type=float, default=2.0)
+    ap.add_argument("--cf-gamma", type=float, default=0.0, help="counterfactual-negative loss weight (wrong latent must not do as well)")
+    ap.add_argument("--cf-margin", type=float, default=1.0)
+    ap.add_argument("--kl-weight", type=float, default=0.0, help="KL to the cached full-context teacher (scripts/build_teacher.py)")
     ap.add_argument("--raw-prefix", action="store_true", help="curriculum stage 1: prefix = previous chunk embeddings, LoRA only")
     ap.add_argument("--anneal-prefix", default=None,
                     help="curriculum anneal 'START,END': prefix = (1-lam)*raw prev-chunk + lam*converter, lam ramps 0->1 "
@@ -210,9 +217,14 @@ def main():
 
     text_names = [n for n in args.train.split(",") if n]
     chat_names = [n for n in args.train_chat.split(",") if n]
-    train_ds = MixedDataset(text_names, chat_names, args.seq_len, cfg.meta_context, args.chat_fraction, seed=args.seed)
-    dl = DataLoader(train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate_masked, drop_last=True,
-                    num_workers=1, generator=torch.Generator().manual_seed(args.seed + step))
+    use_teacher = args.kl_weight > 0
+    if use_teacher:
+        train_ds = MixedTeacherDataset(text_names, chat_names, args.seq_len, cfg.meta_context, args.chat_fraction, seed=args.seed)
+        print(f"teacher caches found for {len(train_ds.teachers)}/{len(chat_names)} chat corpora", flush=True)
+    else:
+        train_ds = MixedDataset(text_names, chat_names, args.seq_len, cfg.meta_context, args.chat_fraction, seed=args.seed)
+    dl = DataLoader(train_ds, batch_size=args.batch, shuffle=True, collate_fn=collate_teacher if use_teacher else collate_masked,
+                    drop_last=True, num_workers=1, generator=torch.Generator().manual_seed(args.seed + step))
     val_loaders = {n: DataLoader(MixedDataset([n], [], args.seq_len, cfg.meta_context), batch_size=args.batch,
                                  collate_fn=collate_masked) for n in args.val.split(",") if n}
     val_loaders.update({n: DataLoader(MixedDataset([], [n], args.seq_len, cfg.meta_context), batch_size=args.batch,
@@ -245,6 +257,7 @@ def main():
             batch = next(it)
         except StopIteration:
             it = iter(dl); batch = next(it)
+        teacher = (batch[2].to(device), batch[3].to(device)) if len(batch) == 4 else None
         batch, mask = batch[0].to(device), batch[1].to(device)
         for g in opt.param_groups:
             g["lr"] = lr_at(step) * g.get("lr_scale", 1.0)
@@ -252,7 +265,7 @@ def main():
             a0, a1 = (int(x) for x in args.anneal_prefix.split(","))
             model.prefix_blend = min(1.0, max(0.0, (step - a0) / max(1, a1 - a0)))
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
-            res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask)
+            res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask, teacher=teacher)
         if not torch.isfinite(res.loss):
             nan_steps += 1
             print(f"non-finite loss at step {step + 1} (skip {nan_steps})", flush=True)
@@ -279,7 +292,8 @@ def main():
             rec = {f"rec{l}": v.item() for l, v in res.rec_per_level.items()}
             rec.update({f"mem{k}": v.item() for k, v in res.mem_per_lag.items()})
             entry = {"step": step, "loss": res.loss.item(), "token_loss": res.token_loss.item(),
-                     "rec_loss": res.rec_loss.item(), "mem_loss": res.mem_loss.item(), "prefix_blend": model.prefix_blend, **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
+                     "rec_loss": res.rec_loss.item(), "mem_loss": res.mem_loss.item(), "prefix_blend": model.prefix_blend,
+                     "cf_loss": res.cf_loss.item(), "kl_loss": res.kl_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
                      "sec_per_step": dt / (args.log_every if step > 1 else 1),
                      "mem_avail_gib": mem_available_gib(),
                      "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0,

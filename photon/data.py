@@ -331,3 +331,64 @@ def load_long_docs(name: str) -> list[np.ndarray]:
     flat = np.memmap(CACHE / f"{name}.long.bin", dtype=np.uint32, mode="r")
     off = meta["offsets"]
     return [flat[off[i]:off[i + 1]] for i in range(len(off) - 1)]
+
+
+# ----------------------------------------------------------------------------- teacher cache (KL)
+TEACHER_K = 8
+
+
+def teacher_paths(name: str) -> tuple[Path, Path]:
+    return CACHE / f"{name}.tids.bin", CACHE / f"{name}.tlp.bin"
+
+
+def has_teacher(name: str) -> bool:
+    a, b = teacher_paths(name)
+    return a.exists() and b.exists()
+
+
+class TeacherStore:
+    """Top-k next-token distribution of the full-context vanilla model for every record of a chat corpus:
+    ids (N, seq_len, k) uint32 and log-probs (N, seq_len, k) float16, row-aligned with ``<name>.chat.bin``.
+    Position t holds the distribution *for* token t (given tokens < t); position 0 is uniform-ish filler."""
+
+    def __init__(self, name: str, seq_len: int, k: int = TEACHER_K):
+        a, b = teacher_paths(name)
+        self.ids = np.memmap(a, dtype=np.uint32, mode="r").reshape(-1, seq_len, k)
+        self.lp = np.memmap(b, dtype=np.float16, mode="r").reshape(-1, seq_len, k)
+
+    def __getitem__(self, j):
+        return torch.from_numpy(self.ids[j].astype(np.int64)), torch.from_numpy(self.lp[j].astype(np.float32))
+
+
+class MixedTeacherDataset(Dataset):
+    """MixedDataset items plus the teacher's (ids, logprobs) for chat records that have a cache
+    (zeros / -inf for records without one, so the KL term contributes nothing there)."""
+
+    def __init__(self, text_names, chat_names, seq_len, meta_context, chat_fraction=0.5, seed=0, k=TEACHER_K):
+        self.base = MixedDataset(text_names, chat_names, seq_len, meta_context, chat_fraction, seed)
+        self.k, self.seq_len = k, seq_len
+        self.teachers = {}
+        if self.base.chat is not None:
+            for i, n in enumerate(chat_names):
+                if has_teacher(n):
+                    self.teachers[i] = TeacherStore(n, seq_len, k)
+        self.has_any = bool(self.teachers)
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, idx):
+        ids, mask = self.base[idx]
+        kind, i = self.base.items[idx]
+        t_ids = torch.zeros(self.seq_len, self.k, dtype=torch.long)
+        t_lp = torch.full((self.seq_len, self.k), -1e4)                     # exp -> 0: no contribution
+        if kind == "c":
+            src, j = self.base.chat.index[i]
+            if src in self.teachers:
+                t_ids, t_lp = self.teachers[src][j]
+        return ids, mask, t_ids, t_lp
+
+
+def collate_teacher(batch):
+    ids, masks, tids, tlps = zip(*batch)
+    return torch.stack(ids), torch.stack(masks), torch.stack(tids), torch.stack(tlps)

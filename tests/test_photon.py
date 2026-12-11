@@ -289,3 +289,35 @@ def test_llm_encoder_level1_variant():
     for t in range(P, cfg.meta_context - 1):
         logits = model.step(state, ids[:, t])
         assert torch.allclose(logits, tf.logits[:, t + 1], atol=1e-4), ("rec", t)
+
+
+def test_signal_reshaping_terms():
+    """Position weights, counterfactual negatives and teacher KL: finite, off when zero, affect gradients."""
+    torch.manual_seed(0)
+    cfg = tiny_config(L=2)
+    model = PhotonModel(cfg, ScratchBackbone(cfg, cfg.token_decoder)).train()
+    T = cfg.meta_context * 2
+    ids = torch.randint(0, cfg.vocab_size, (2, T))
+    base = model(ids)
+    assert base.cf_loss.item() == 0.0 and base.kl_loss.item() == 0.0
+    cfg.pos_weight = 2.0
+    pw = model(ids)
+    assert not torch.allclose(pw.token_loss, base.token_loss)           # reweighted
+    cfg.pos_weight = 0.0; cfg.cf_gamma = 0.5
+    cf = model(ids)
+    assert torch.isfinite(cf.cf_loss) and torch.allclose(cf.token_loss, base.token_loss, atol=1e-5)
+    assert torch.allclose(cf.loss, cf.token_loss + cfg.alpha * cf.rec_loss + 0.5 * cf.cf_loss)
+    model.eval(); assert model(ids).cf_loss.item() == 0.0; model.train()  # eval: no negatives
+    # teacher KL: teacher == student top-k distribution -> KL ~ 0 ; teacher peaked elsewhere -> positive
+    cfg.cf_gamma = 0.0; cfg.kl_weight = 1.0
+    with torch.no_grad():
+        lg = model(ids, return_logits=True).logits
+        lp = torch.log_softmax(lg, -1); t_lp, t_ids = lp.topk(8, -1)
+    same = model(ids, teacher=(t_ids, t_lp))
+    assert same.kl_loss.item() < 1e-3
+    other = model(ids, teacher=(t_ids, torch.full_like(t_lp, -100.0).index_fill_(-1, torch.tensor([7]), 0.0)))
+    assert other.kl_loss.item() > 0.1
+    # window subsampling with teacher and cf together runs
+    cfg.cf_gamma = 0.3
+    sub = model(ids, window_fraction=0.5, generator=torch.Generator().manual_seed(0), teacher=(t_ids, t_lp))
+    assert torch.isfinite(sub.loss)
