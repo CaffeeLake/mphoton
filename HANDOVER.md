@@ -496,6 +496,33 @@ from scratch, 134B tokens) and the conversion goal (keep the pretrained decoder)
 in tension at this scale; see 3l for what remains (decoder-side initialisation of F^(1), much
 longer training).
 
+## 3p. Idea (i), small scale (12-11/12): F^(1) = the LLM's own layers over chunk latents
+
+800 steps each, memory loss, no LoRA; reference = mem run (B) at the same step.
+
+| step 800 | B (ref) | **i_l1_pre6** (F^(1) = layers 0-5) | **i_l1_full** (F^(1) = whole LLM) |
+|---|---|---|---|
+| valchat_en / valthink_en | **2.955 / 2.609** | 3.031 / 2.734 | 3.091 / 2.767 |
+| range val_en K=128 / 2048 | - | 3.717 / 3.682 | 3.602 / 3.535 (4 docs) |
+| long_en delta 4k | - | -0.001 | +0.000 |
+| mem cos-dist lag 2 / 32 | 0.48 / 0.54 (@600) | 0.18 / 0.19 | **0.05 / 0.06** |
+
+Chat loss is *worse* than the 1024-d trained encoder at equal steps (a 2304-d chunker/converter
+pair with 2.5x the parameters learns more slowly), and the far-context measures are unchanged.
+The memory heads are the striking part: with the whole frozen LLM as F^(1), the latent
+conditioning a chunk reconstructs chunks 32 back with cosine 0.94 after 800 steps - the LLM is
+an excellent context encoder for its own embeddings - and the token decoder still does not use
+it (range flat, delta 0). Note the per-step cost: 8.5 s (pre6) and 15 s (full) vs 7.5 s.
+
+Verdict on (i) at this scale: the quality of the latent stream is not the limiting factor either.
+Every diagnostic now points at the same interface: the frozen decoder (with or without an
+attention LoRA) reads an uncompressed previous chunk through the prefix (stage 1, 2.41) but does
+not read *any* learned compressed representation of it, however informative (cos 0.94 to the
+chunk summary). Training the decoder itself (beyond attention LoRA) is what the paper does and
+what conversion forbids; the remaining knob inside the conversion constraint is a much larger
+decoder adapter (full-rank, or MoE-expert LoRA, which vLLM cannot serve in NVFP4) or far more
+training, neither of which this verification can afford to test well.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
