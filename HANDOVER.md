@@ -470,6 +470,32 @@ still above D's 2.73 at the same step with 1000 steps of pure-converter training
 early signal is that once the raw component is gone the model is where the other runs are;
 final probe at ~19:30.
 
+### 3o (final). Anneal run at step 3000
+
+| | D | stage 2 | **anneal** |
+|---|---|---|---|
+| valchat_en / valthink_en | 2.727 / 2.257 | 2.753 / 2.304 | 3.005 / 2.561 |
+| range val_en K=128 / 2048 | 3.573 / 3.575 | 3.575 / 3.565 | 3.766 / 3.737 |
+| long_en tail / delta 4k | 4.18 / -0.002 | 4.18 / -0.002 | 4.41 / +0.005 |
+| RULER en ALL | 0.00 | 0.00 | 0.00 |
+| mem cos-dist lag 2 / 32 | 0.27 / 0.40 | 0.31 / 0.42 | **0.15 / 0.16** |
+
+The anneal is the *worst* of the three on every token metric (it spent half its budget with a
+prefix that was mostly raw embeddings, so the converter got 1500 effective steps) and has by far
+the best memory heads: the latent conditioning each chunk reconstructs chunks 32 back with
+cosine 0.84. This is the clearest form of the finding so far: **the hierarchy can be made to
+carry 500+ tokens of context in its latent, and the frozen decoder's loss does not move by a
+single hundredth of a nat when it does.** Gradually tightening the bottleneck did not make the
+LoRA readout follow the compression; at λ=1 the model is where every other run is.
+
+Verdict on (ii): both forms (stage 1 -> 2 replacement, and anneal) fail to transfer the
+uncompressed-prefix readout to compressed prefixes. Together with 3f/3i/3j/3k/3n: with ~25M
+training tokens per run and the decoder frozen up to an attention LoRA, no tested lever makes
+the token level use context beyond the previous chunk. The paper's recipe (train the decoder
+from scratch, 134B tokens) and the conversion goal (keep the pretrained decoder) appear to be
+in tension at this scale; see 3l for what remains (decoder-side initialisation of F^(1), much
+longer training).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

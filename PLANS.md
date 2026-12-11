@@ -107,6 +107,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [~] (ii) curriculum: stage 1 (raw previous-chunk prefix + LoRA) shows the LLM reads an
   uncompressed prefix (valchat 1.73 vs 2.73) - HANDOVER 3m. Rerun after NaN; then stage 2:
   init from stage-1 LoRA, switch to converter output, train hierarchy (+LoRA at low lr).
+- [x] stage 2 and anneal both run (HANDOVER 3o): no transfer of the readout to compressed prefixes.
 - [x] (code) prefix anneal `--anneal-prefix START,END` (HANDOVER 3o when run): blend raw prev-chunk
   and converter prefix, λ 0→1; test. Planned run after stage 2: init from stage-1 LoRA, anneal
   over steps 0..1500 of 3000, lora_lr 1e-4, mem loss.
