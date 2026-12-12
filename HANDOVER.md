@@ -527,6 +527,18 @@ what conversion forbids; the remaining knob inside the conversion constraint is 
 decoder adapter (full-rank, or MoE-expert LoRA, which vLLM cannot serve in NVFP4) or far more
 training, neither of which this verification can afford to test well.
 
+## 3q. Long run `runs/long_lora_mem`, snapshot at 2500 (12-12 13:14; paused for the signal run)
+
+Same config as D. valchat_en 2.753 / valthink_en 2.413 at 2500 (D reached 2.727 / 2.257 at 3000
+with its LR already decayed; this run is still at constant LR, so on track or slightly better).
+Probe: range val_en 3.579 / 3.555 (K=128 / 2048), delta -0.005, mem cos-dist 0.31 / 0.41 -
+identical to every previous run. Checkpoint `step2500.pt`; resumes after the signal run.
+
+Teacher caches for the KL term are being built (vLLM prompt_logprobs top-8 over whole 2048-token
+records, 0.3 s/record => ~5 h for all 60k; chat_en/chat_ja (27k records) are dropped from the
+build for this first signal run - the KL term is then zero on those records - to keep the
+schedule; the signal run starts ~16:00).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

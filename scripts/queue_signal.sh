@@ -10,7 +10,7 @@ tpid() { ps -eo pid,cmd | grep "train.py --backbone inkling --out $1 " | grep -v
 while [ "$(ckstep)" != "2500" ]; do sleep 120; done
 log "pause long run at 2500"; kill $(tpid $LONG); sleep 25; cp $LONG/last.pt $LONG/step2500.pt
 $PY scripts/probe_range.py $LONG --ckpt step2500.pt > $LONG/probe2500.log 2>&1; wait_mem
-log "teacher caches"; $PY scripts/build_teacher.py distill_en distill_ja think_en think_en_sys think_multi think_ja retrieval_en retrieval_ja chat_en chat_ja > runs/build_teacher.log 2>&1; wait_mem
+log "teacher caches"; $PY scripts/build_teacher.py distill_en distill_ja think_en think_en_sys think_multi think_ja retrieval_en retrieval_ja > runs/build_teacher.log 2>&1; wait_mem
 RUN=runs/signal_lora; OUT=models/mphoton-signal-lora; mkdir -p $RUN
 DATA="--train \"\" --train-chat retrieval_en,retrieval_ja,distill_en,distill_ja,think_en,think_en_sys,think_multi,think_ja,chat_en,chat_ja --chat-fraction 1.0 --val val_en --val-chat valchat_en,valthink_en"
 COMMON="--backbone inkling --chunks 16,4 --prefix 16,4 --dim 1024 --layers 4 --batch 8 --window-fraction 0.03125 --warmup 50 --decay-frac 0.3 --eval-every 200 --eval-batches 2 --save-every 100 --log-every 10"
