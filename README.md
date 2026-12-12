@@ -201,20 +201,44 @@ on top of vLLM's own `LLMEngine`.
 - **Frozen LLM as top-level context encoder** (`--llm-encoder`): the chunk latents are run through
   the LLM itself (as input embeddings) so the coarse stream lives in its representation space.
 - **Mid-layer encoder input** (`--encoder-layers 6`): `X^(0)` is the LLM's hidden state after its
-  six pre-loop layers instead of the token embedding (HF backbone only).
+  six pre-loop layers instead of the token embedding (HF backbone only). `--llm-encoder-level 1
+  --llm-encoder-layers 6` instead puts the LLM's pre-loop layers in as F^(1).
+- **Training-signal reshaping** (12-12, after a multi-model review): `--pos-weight/--pos-tau`
+  (loss weight concentrated on the first tokens of each chunk, where the prefix matters);
+  `--cf-gamma/--cf-margin` (counterfactual negatives: the same window decoded with another
+  sequence's latent must lose by a margin, so the decoder is forced to depend on the latent's
+  content); `--kl-weight` (KL to the full-context vanilla model's cached top-k distribution,
+  `scripts/build_teacher.py`). None of these change inference.
 - Chat-only training with assistant masks, self-distilled targets, synthetic retrieval tasks.
 
-## Status (2026-12-07)
+## What was learned (summary of HANDOVER 3)
 
-- Core + both backbones implemented; unit tests pass (teacher-forced logits ==
-  streamed logits for HierGen and RecGen; causality; cache bounds).
-- First converted-LLM run (`runs/ink16x4`, C=(16,4), 2600 steps / 21M tokens):
-  PPL 35.5 (en) / 22.2 (ja) / 72 (wikitext) vs vanilla 9.2 / 8.1 / 8.1; fluent
-  but content-blind (needle 0/3). Adapter: `models/mphoton-ink16x4-s2600`.
-- Inference (vLLM NVFP4, batch 8): PF 2048/128 — 2.4x throughput, 7.2x less KV,
-  17x TPM vs vanilla; DE 128/2048 — parity (vLLM step latency bound); 64
-  concurrent sequences through the HTTP server: 813 tok/s.
-- Server verified live: chat / Responses (streaming, reasoning split, tools),
-  `--max-total-tokens` admission control.
+1. The mechanics reproduce: hierarchical prefill, chunk-parallel local decoding, HierGen ==
+   RecGen under consistency, KV independent of context length, 2.4x throughput / 7x less KV at
+   2k-token prompts on the NVFP4 base, a servable adapter format with LoRA.
+2. Converting a *frozen* pretrained decoder did not yield a model that uses context beyond the
+   previous chunk, across every lever tried at ~25M tokens per run: chunk size, prefix width,
+   retrieval-style data, memory loss, attention LoRA, LLM-space latents, prefix curricula.
+   The far content *is* in the latent (memory heads reconstruct chunks 512 tokens back at cosine
+   0.94), and the decoder's loss does not move when it is. The decoder reads an uncompressed
+   previous chunk through a prefix (loss 2.41 vs 3.55) but no learned compressed one.
+3. The paper's recipe trains the decoder from scratch on 134B tokens; the public "converted
+   Inkling" results elsewhere rest on a lexical retrieval side channel, not on the hierarchy
+   (HANDOVER 3m). Both facts are consistent with 2.
+4. Still open at the time of writing: the one-day run (4x data) and the training-signal run.
+
+## Status (2026-12-12)
+
+- Core, HF training backbone, vLLM inference backbone, engine, OpenAI-compatible server
+  (chat / completions / Responses, reasoning + tool-call parsing, LoRA, admission control);
+  57 tests.
+- Best adapters so far: `models/mphoton-ink16x4-r16-lora` (LoRA r=32 + memory loss) and
+  `models/mphoton-ink16x4-r16-llmenc` (frozen LLM as F^(2)); chat-val loss 2.70-2.73,
+  previous-chunk context only (HANDOVER 3k/3n). Runs in progress: `runs/long_lora_mem`
+  (10k steps) and `runs/signal_lora` (position weights + counterfactual negatives + KL).
+- Inference (vLLM NVFP4, batch 8): PF 2048/128 — 2.4x throughput, 7.2x less KV, 17x TPM vs
+  vanilla; DE 128/2048 — parity (vLLM step-latency bound); 64 concurrent sequences through the
+  HTTP server: 813 tok/s. PF numbers predate the mixed-prompt fix (HANDOVER 3e) and are to be
+  re-measured.
 
 Numbers, traps and incidents: `HANDOVER.md`. Plan: `PLANS.md`.

@@ -3,9 +3,13 @@
 Rule: a later measurement voids an earlier one; keep only live numbers here.
 Narrative of *why* goes to `README.md`, plan/status to `PLANS.md`.
 
-## 0. State (2026-12-06, start)
+## 0. State (2026-12-12)
 
-Nothing trained or measured yet. Design decided, see README "Interpretation".
+Read in this order: 3l (verdict so far), 3p (latest structural test), 3m (what the other public
+re-implementation actually does), 3e (a bug that voided early numbers), 2 (incident), 5 (traps).
+Sections 3a-3p are chronological; a later one supersedes an earlier one where they overlap.
+Running: `runs/long_lora_mem` (paused at 2500 for the signal run, resumable) and
+`runs/signal_lora` (see PLANS). Adapters in `models/`, eval caches in `bench_cache/`.
 
 ## 1. Environment facts (measured)
 
