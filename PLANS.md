@@ -57,12 +57,12 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [x] `photon/server.py`: OpenAI-compatible server with streaming; `/v1/responses` with reasoning items and `previous_response_id` (user request); protocol tests `tests/test_server.py`. Inkling reasoning/tool-call block parser `photon/inkling_format.py` (chat `tool_calls`, Responses `function_call` items, tool rounds through the chat template).
 - [x] Smoke test engine + server (HANDOVER 3c): engine == lockstep output; HTTP load numbers.
 - [-] Native vLLM model plugin (`vllm serve <dir>`): not feasible, see README "Why not a native vLLM model plugin".
-- [ ] (optional) GGUF export of the adapter for a llama.cpp-side driver.
+- [-] (not pursued; vLLM path is the deliverable) GGUF export of the adapter for a llama.cpp-side driver.
 
 ## 4b. Next experiments
 
 - [x] `runs/ink16x4` to 2600 steps: PPL 35.5 / 22.2 / 72.0 (HANDOVER 3b); adapter `models/mphoton-ink16x4-s2600`.
-- [~] Lower compression: `runs/ink8x4` C=(8,4), R=(8,4), batch 8, window_fraction 1/16
+- [x] (worse, HANDOVER 3f) Lower compression: `runs/ink8x4` C=(8,4), R=(8,4), batch 8, window_fraction 1/16
   (same LLM tokens/step as ink16x4, 2x hierarchy tokens), 2600 steps, same WSD; started
   12-07 15:13, 12.2 s/step, ETA ~23:50 JST. Compare PPL / needle against ink16x4 at 2600.
 - [x] Chat-format training data: `data.py` chat corpora with assistant masks (ultrachat en 12M
@@ -87,12 +87,12 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   in vLLM (a chunk's KV starts from a fresh prefix, and the engine has no append-to-finished API);
   the per-chunk overhead is one prefill step per 16 tokens (~6%) plus the Python hierarchy time,
   which the batching addresses.
-- [ ] Train the recursive loss at level 1 in the LLM's own space (requires the
+- [-] (superseded by the memory loss and the llm_encoder variant) Train the recursive loss at level 1 in the LLM's own space (requires the
   LLM final hidden state as target; skipped so far).
 
 ## 4b-2. Run `ink16x4_r16_chat` (user decision 12-08: (1)+(3))
 
-- [~] C=(16,4), **R=(16,4)**, **chat data only** (user: the base is a chat model; plain web text
+- [x] (HANDOVER 3i: no far context) C=(16,4), **R=(16,4)**, **chat data only** (user: the base is a chat model; plain web text
   is off-distribution for the token decoder): synthetic retrieval tasks (RULER-style, training
   filler, seeds disjoint from eval; en 6k + ja 3k records), self-distilled 3k, reasoning SFT
   (smoltalk2 think en/sys/multi, Tengentoppa ja), ultrachat/magpie. batch 8, window_fraction 1/32
@@ -101,7 +101,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   Judge by longeval delta / RULER and chat-val loss, not text PPL.
   **Result (HANDOVER 3i): no change in delta / RULER; prefix carries the previous chunk only.**
 - [x] Self-distillation complete: 10k en + 5k ja with thinking blocks (continuous-submission engine loop).
-- [~] `runs/ink16x4_r16_enc6`: `--encoder-layers 6`, R=(16,4), chat-only incl. full distilled sets;
+- [x] stopped at 200 for the A/B (HANDOVER 3j); `runs/ink16x4_r16_enc6`: `--encoder-layers 6`, R=(16,4), chat-only incl. full distilled sets;
   started 12-09 12:13, 10.5 s/step, ETA ~21:00; `scripts/after_train_hf.sh` evaluates (HF backend).
 - [x] (code, GPU-free) memory loss `--mem-lags/--beta` (README "mPHOTON additions"); tests.
 - [x] B `ink16x4_r16_mem` (memory loss) to 3000: heads reconstruct far chunks (cos-dist 0.3-0.4),
@@ -109,7 +109,7 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
 - [x] D `ink16x4_r16_lora` (LoRA r=32 on attention + memory loss): chat loss slightly better,
   far context unchanged (HANDOVER 3k). Export `models/mphoton-ink16x4-r16-lora` (with PEFT LoRA,
   vLLM-servable).
-- [~] (ii) curriculum: stage 1 (raw previous-chunk prefix + LoRA) shows the LLM reads an
+- [x] (ii) curriculum (HANDOVER 3m/3o): stage 1 (raw previous-chunk prefix + LoRA) shows the LLM reads an
   uncompressed prefix (valchat 1.73 vs 2.73) - HANDOVER 3m. Rerun after NaN; then stage 2:
   init from stage-1 LoRA, switch to converter output, train hierarchy (+LoRA at low lr).
 - [x] stage 2 and anneal both run (HANDOVER 3o): no transfer of the readout to compressed prefixes.
