@@ -81,7 +81,8 @@ Legend: `[ ]` todo, `[~]` in progress, `[x]` done, `[-]` dropped (reason given).
   `train.py --encoder-layers`, recorded in the adapter config. HF-backbone only (vLLM has no
   partial forward; `PhotonEngine` refuses such adapters). [ ] train a run with it.
 - [x] (code) efficiency, from the review: `--kv-block-size 16` default in the server (verify on GPU:
-  `scripts/smoke_engine.py <adapter> 16`); batched hierarchy updates across sequences finishing in
+  `scripts/smoke_engine.py <adapter> 16`; estimate: 20-token window -> 2 pages = 33 MiB vs 66 MiB
+  with 64-token pages, so ~2x not 4x; R=16 adapters (32-token window) fill 2 pages exactly); batched hierarchy updates across sequences finishing in
   the same step (`PhotonModel.push_tokens_many`, grouped by state signature; test == individual);
   per-step timing split engine / hierarchy in `/stats`. "One request per sequence" is not possible
   in vLLM (a chunk's KV starts from a fresh prefix, and the engine has no append-to-finished API);
