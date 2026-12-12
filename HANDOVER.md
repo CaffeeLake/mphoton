@@ -539,6 +539,34 @@ records, 0.3 s/record => ~5 h for all 60k; chat_en/chat_ja (27k records) are dro
 build for this first signal run - the KL term is then zero on those records - to keep the
 schedule; the signal run starts ~16:00).
 
+## 3r. Signal run `runs/signal_lora` (pos-weight 3 + counterfactual gamma 0.5 + KL 0.5; 12-12 16:50 -> 12-13 03:55)
+
+| | D | **signal** |
+|---|---|---|
+| valchat_en / valthink_en | 2.727 / 2.257 | 3.387 / 2.825 |
+| diag true / start / shuffled / other-doc (valchat_en) | 2.72 / 3.43 / 3.35 / 3.67 | 2.84 / 5.70 / **12.21 / 12.00** |
+| range val_en K=128 / 2048 (4 docs) | 3.57 / 3.58 | 3.50 / 3.50 (noisy) |
+| long_en tail / delta 4k | 4.18 / -0.002 | 4.93 / +0.006 |
+| RULER en ALL | 0.00 | 0.00 |
+| train cf_loss 50 -> 3000 | - | 0.95 -> 0.12 |
+
+The counterfactual term did exactly what it was asked: the decoder now depends on the latent's
+*identity* - a wrong latent costs 9 nats per token (vs 0.9 for D), the "start" latent 2.9. It did
+**not** make the decoder read far *content*: the true-latent loss is worse than D's (2.84 vs 2.72,
+the CE paid for the discriminative pressure), the effective range is still flat, delta ~0,
+RULER 0. The model learned a cheap way to satisfy the margin - make the output distribution
+collapse (loss ~12) whenever the prefix is not the one it was trained with on that window - which
+is a key-matching behaviour on the latent, not a reading of what the latent encodes. KL to the
+full-context teacher stayed at 1.4-1.7 nats (the teacher sees the context; the student cannot
+match it with what it has). Position weighting alone is not separable here (not ablated).
+
+Taken together with 3a-3q this closes the loop on the training signal as well: the hierarchy
+carries the content (3o/3p), the decoder can be forced to *condition on* the latent (3r), and
+still nothing in the latent is used to predict tokens better than the previous chunk already
+allows. The remaining explanation is capacity on the decoder side of the interface: 16 soft
+rows into a frozen 24-layer MoE decoder (plus a rank-32 attention LoRA) are read as a key, not
+as a message, within the training budgets tested here.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
