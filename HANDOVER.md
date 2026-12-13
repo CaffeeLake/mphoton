@@ -613,6 +613,21 @@ far-context picture on this trend. Checkpoint `step5000.pt` kept; the run can be
 10000 (LR decay from 7000) if a final chat-loss number is wanted, but the long-context question
 is answered: no.
 
+## 3u. KV-level memory, S=1 (`runs/kvmem_kv1`, 800 steps; 12-13 17:38-19:40)
+
+| step 800 | D | mem run | **kv1** (D + 1 K/V slot per layer) |
+|---|---|---|---|
+| valchat_en / valthink_en | 2.947 / 2.650 | 2.955 / 2.609 | **2.898 / 2.530** |
+| range val_en K=128 / 256 / 2048 | - | - | 3.671 / 3.619 / 3.627 |
+| long_en 4k delta | - | - | -0.000 |
+| mem cos-dist lag 2 / 32 | - | 0.48 / 0.54 (@600) | 0.45 / 0.49 |
+
+The KV slot is the **best 800-step chat loss of any run** (-0.05 / -0.08 vs D at the same step), at
+no extra step time (7.8 s), and the projector is clearly used (V weights grew from 0 to norm 17;
+K norm 52). It is read as the previous chunk is read - the far-context picture is the same flat
+range and zero delta. The learned per-head bias stayed at ~0 (±0.02): the frozen heads neither
+seek nor shun the slot beyond the log(16) prior. S=4 (3000 steps) running, ETA 02:30.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
