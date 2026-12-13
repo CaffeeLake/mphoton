@@ -30,7 +30,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-_state = threading.local()
+# Process-global, not thread-local: activation-checkpoint recomputation runs on the autograd engine's
+# thread, where a thread-local set by the forward would be empty (and the recompute would then see a
+# different graph than the original forward -> CheckpointError). One training process drives one model.
+_state = type("S", (), {"slots": None})()
 
 
 def current_slots():
@@ -55,20 +58,23 @@ def clear():
 
 
 class MemorySlots:
-    """Per-layer memory K/V for a batch of windows.
+    """Lazy per-layer memory K/V: holds the latent (N, D) and the projector; ``get(l)`` computes layer l's
+    K (N, n_kv, S, hd), V (N, n_kv, S, hd) and bias (n_heads, S) when the attention asks for them.
 
-    keys[l], values[l]: (N, n_kv, S, hd); bias[l]: (n_heads, S) added to the slot logits (log-mass +
-    learned). ``layer_of(cache_layer_idx)`` maps the model's (loop-expanded) layer index to a physical one.
+    Computing inside the attention call (rather than once up front) matters under activation
+    checkpointing: the recompute pass then performs the same ops and saves the same tensors as the
+    original forward. Results are not cached across layers of one pass (cheap: a small matmul).
     """
 
-    def __init__(self, keys: list[torch.Tensor], values: list[torch.Tensor], bias: list[torch.Tensor], n_layers: int):
-        self.keys, self.values, self.bias, self.n_layers = keys, values, bias, n_layers
+    def __init__(self, latent: torch.Tensor, projector: "KVMemProjector"):
+        self.latent, self.proj = latent, projector
+        self.n_layers = projector.n_layers
 
     def layer_of(self, module) -> int:
         return module.layer_idx            # loop passes reuse the module -> same physical layer
 
-    def to(self, dtype):
-        return self
+    def get(self, l: int):
+        return self.proj.layer_kv(self.latent, l)
 
 
 def photon_kvmem_attention(module, query, key, value, attention_mask, scaling, dropout=0.0,
@@ -91,13 +97,13 @@ def photon_kvmem_attention(module, query, key, value, attention_mask, scaling, d
         logits = logits + attention_mask
     extra = None
     if slots is not None:
-        l = slots.layer_of(module)
-        mk = repeat_kv(slots.keys[l].to(query.dtype), module.num_key_value_groups)      # (N, H, S, hd)
-        mv = repeat_kv(slots.values[l].to(query.dtype), module.num_key_value_groups)
+        mk_, mv_, bias = slots.get(slots.layer_of(module))
+        mk = repeat_kv(mk_.to(query.dtype), module.num_key_value_groups)                 # (N, H, S, hd)
+        mv = repeat_kv(mv_.to(query.dtype), module.num_key_value_groups)
         if mk.shape[0] != query.shape[0]:                                               # broadcast over batch
             mk = mk.expand(query.shape[0], -1, -1, -1); mv = mv.expand(query.shape[0], -1, -1, -1)
         extra = torch.matmul(query, mk.transpose(2, 3)) * scaling                        # (N, H, Q, S)
-        extra = extra + slots.bias[l].to(extra.dtype)[None, :, None, :]
+        extra = extra + bias.to(extra.dtype)[None, :, None, :]
         logits = torch.cat([logits, extra], dim=-1)
     n_real = k.shape[2]
     if sinks is not None:
@@ -144,13 +150,15 @@ class KVMemProjector(nn.Module):
         self.head_bias = nn.Parameter(torch.zeros(n_layers, n_heads, slots))
 
     def forward(self, latent: torch.Tensor) -> MemorySlots:
+        return MemorySlots(latent, self)
+
+    def layer_kv(self, latent: torch.Tensor, l: int):
         N = latent.shape[0]
+        per = self.S * self.n_kv * self.hd
         h = self.down(latent.float())
-        k = self.k_up(h).view(N, self.n_layers, self.n_kv, self.S, self.hd)
-        v = self.v_up(h).view(N, self.n_layers, self.n_kv, self.S, self.hd)
-        bias = self.log_mass + self.head_bias
-        return MemorySlots([k[:, l] for l in range(self.n_layers)], [v[:, l] for l in range(self.n_layers)],
-                           [bias[l] for l in range(self.n_layers)], self.n_layers)
+        k = F.linear(h, self.k_up.weight[l * per:(l + 1) * per], self.k_up.bias[l * per:(l + 1) * per]).view(N, self.n_kv, self.S, self.hd)
+        v = F.linear(h, self.v_up.weight[l * per:(l + 1) * per]).view(N, self.n_kv, self.S, self.hd)
+        return k, v, self.log_mass + self.head_bias[l]
 
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
