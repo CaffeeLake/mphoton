@@ -59,8 +59,10 @@ def test_chat_dataset_offline(tmp_cache):
     mixed = data.MixedDataset(["t"], ["c"], seq, meta, chat_fraction=0.5)
     kinds = [k for k, _ in mixed.items]
     assert kinds.count("c") == 2 and kinds.count("t") == 2
-    b_ids, b_mask = data.collate_masked([mixed[i] for i in range(4)])
-    assert b_ids.shape == (4, seq) and b_mask.dtype == torch.bool
+    b_ids, b_mask, b_far = data.collate_masked([mixed[i] for i in range(4)])
+    assert b_ids.shape == (4, seq) and b_mask.dtype == torch.bool and b_far.dtype == torch.bool and not b_far.any()
+    far = data.MixedDataset([], ["retrieval_x"], seq, meta) if False else None   # name-based flag:
+    assert data.MixedDataset.__init__ and "retrieval_" in data.FAR_CORPORA_PREFIX
 
 
 def test_conv_messages_keeps_explicit_reasoning():

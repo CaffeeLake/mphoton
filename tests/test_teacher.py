@@ -17,8 +17,8 @@ def test_teacher_dataset(tmp_path, monkeypatch):
     assert ds.has_any and set(ds.teachers) == {0}
     got = [ds[i] for i in range(len(ds))]
     b = data.collate_teacher(got)
-    assert b[2].shape == (3, seq, k) and b[3].shape == (3, seq, k)
-    with_t = [g for g in got if g[3].max() > -1e3]
-    without = [g for g in got if g[3].max() <= -1e3]
+    assert b[2].shape == (3,) and b[3].shape == (3, seq, k) and b[4].shape == (3, seq, k)
+    with_t = [g for g in got if g[4].max() > -1e3]
+    without = [g for g in got if g[4].max() <= -1e3]
     assert len(with_t) == 2 and len(without) == 1
-    assert (with_t[0][3] == -1.0).all()
+    assert (with_t[0][4] == -1.0).all()

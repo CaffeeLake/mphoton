@@ -93,6 +93,8 @@ class PhotonConfig:
     kv_slots: int = 0
     kv_rank: int = 256
     kv_mass: float = 16.0
+    kv_anchor: float = 0.0             # (a) weight of the chunk-K/V anchor loss on slot 0
+    kv_rank_weight: float = 0.0        # (b) weight of the far-query slot-ranking loss (needs retrieval records in the batch)
     # top-level context encoder F^(L) = the frozen LLM itself, run over the chunk latents as input
     # embeddings (idea taken from kiyo2010's re-implementation, re-implemented): requires
     # dims[L] == backbone.dim; the latent stream then lives in the LLM's own representation space.

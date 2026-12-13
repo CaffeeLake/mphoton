@@ -78,6 +78,7 @@ def build(args):
         cfg.pos_weight, cfg.pos_tau = args.pos_weight, args.pos_tau
         cfg.cf_gamma, cfg.cf_margin, cfg.kl_weight = args.cf_gamma, args.cf_margin, args.kl_weight
         cfg.kv_slots, cfg.kv_rank, cfg.kv_mass = args.kv_slots, args.kv_rank, args.kv_mass
+        cfg.kv_anchor, cfg.kv_rank_weight = args.kv_anchor, args.kv_rank_weight
         cfg.anneal_prefix = args.anneal_prefix is not None
         cfg.llm_encoder = args.llm_encoder
         cfg.llm_encoder_level, cfg.llm_encoder_layers = args.llm_encoder_level, args.llm_encoder_layers
@@ -102,7 +103,8 @@ def evaluate(model, loaders, device, max_batches):
     res = {}
     for name, dl in loaders.items():
         tok, rec, mem, n = 0.0, 0.0, 0.0, 0
-        for i, (batch, mask) in enumerate(dl):
+        for i, item in enumerate(dl):
+            batch, mask = item[0], item[1]
             if i >= max_batches:
                 break
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
@@ -140,6 +142,8 @@ def main():
     ap.add_argument("--kv-slots", type=int, default=0, help="KV-level memory slots per layer from the level-1 latent (HF only)")
     ap.add_argument("--kv-rank", type=int, default=256)
     ap.add_argument("--kv-mass", type=float, default=16.0)
+    ap.add_argument("--kv-anchor", type=float, default=0.0, help="(a) chunk-K/V anchor loss weight on slot 0")
+    ap.add_argument("--kv-rank-weight", type=float, default=0.0, help="(b) far-query slot-ranking loss weight")
     ap.add_argument("--raw-prefix", action="store_true", help="curriculum stage 1: prefix = previous chunk embeddings, LoRA only")
     ap.add_argument("--anneal-prefix", default=None,
                     help="curriculum anneal 'START,END': prefix = (1-lam)*raw prev-chunk + lam*converter, lam ramps 0->1 "
@@ -270,7 +274,8 @@ def main():
             batch = next(it)
         except StopIteration:
             it = iter(dl); batch = next(it)
-        teacher = (batch[2].to(device), batch[3].to(device)) if len(batch) == 4 else None
+        teacher = (batch[3].to(device), batch[4].to(device)) if len(batch) == 5 else None
+        far = batch[2].to(device)
         batch, mask = batch[0].to(device), batch[1].to(device)
         for g in opt.param_groups:
             g["lr"] = lr_at(step) * g.get("lr_scale", 1.0)
@@ -278,7 +283,7 @@ def main():
             a0, a1 = (int(x) for x in args.anneal_prefix.split(","))
             model.prefix_blend = min(1.0, max(0.0, (step - a0) / max(1, a1 - a0)))
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device == "cuda"):
-            res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask, teacher=teacher)
+            res = model(batch, window_fraction=args.window_fraction, generator=gen, loss_mask=mask, teacher=teacher, needs_far=far)
         if not torch.isfinite(res.loss):
             nan_steps += 1
             print(f"non-finite loss at step {step + 1} (skip {nan_steps})", flush=True)
@@ -306,7 +311,8 @@ def main():
             rec.update({f"mem{k}": v.item() for k, v in res.mem_per_lag.items()})
             entry = {"step": step, "loss": res.loss.item(), "token_loss": res.token_loss.item(),
                      "rec_loss": res.rec_loss.item(), "mem_loss": res.mem_loss.item(), "prefix_blend": model.prefix_blend,
-                     "cf_loss": res.cf_loss.item(), "kl_loss": res.kl_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
+                     "cf_loss": res.cf_loss.item(), "kl_loss": res.kl_loss.item(),
+                     "anchor_loss": res.anchor_loss.item(), "rank_loss": res.rank_loss.item(), **rec, "lr": lr_at(step - 1), "gnorm": gnorm.item(),
                      "sec_per_step": dt / (args.log_every if step > 1 else 1),
                      "mem_avail_gib": mem_available_gib(),
                      "cuda_peak_gib": torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else 0,

@@ -58,3 +58,28 @@ def test_kvmem_survives_activation_checkpointing():
     h.float().pow(2).mean().backward()                  # recompute happens here, outside the block
     assert proj.k_up.weight.grad is not None
     kvmem.clear(); text.config._attn_implementation = "eager"
+
+
+def test_anchor_and_ranking_losses():
+    """Capture fills per-layer stats; anchor loss drops when slot 0 is set to the chunk mean; ranking loss
+    prefers higher slot mass on positive windows."""
+    text = tiny_text_model(); kvmem.register(); text.config._attn_implementation = "photon_kvmem"
+    cfg = text.config
+    proj = kvmem.KVMemProjector(24, cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.num_attention_heads, cfg.head_dim, slots=2, rank=8)
+    ids = torch.randint(0, 97, (4, 10)); latent = torch.randn(4, 24)
+    cap = kvmem.Capture(); kvmem.set_capture(cap)
+    with torch.no_grad(), kvmem.inject(proj(latent)):
+        text(input_ids=ids, use_cache=False)
+    kvmem.set_capture(None)
+    assert len(cap.kv_mean) == cfg.num_hidden_layers and len(cap.slot_mass) == cfg.num_hidden_layers
+    assert cap.slot_mass[0].shape[-1] == 2 and cap.kv_mean[0][0].shape == (4, cfg.num_key_value_heads, cfg.head_dim)
+    a0 = proj.anchor_loss(latent, cap).item()
+    assert 0.5 < a0 < 1.5                                     # random vs targets: cosine ~0 -> loss ~1
+    # ranking: fabricate masses where positives get more mass -> small loss; reversed -> larger
+    pos = torch.tensor([1, 1, 0, 0])
+    fake = kvmem.Capture(); fake.slot_mass = {0: torch.tensor([0.5, 0.5, 0.1, 0.1])[:, None, None, None].expand(4, 2, 3, 2).clone()}
+    good = kvmem.ranking_loss(fake, pos).item()
+    fake.slot_mass = {0: torch.tensor([0.1, 0.1, 0.5, 0.5])[:, None, None, None].expand(4, 2, 3, 2).clone()}
+    bad = kvmem.ranking_loss(fake, pos).item()
+    assert good < bad and kvmem.ranking_loss(fake, torch.ones(4)).item() == 0.0
+    kvmem.clear(); text.config._attn_implementation = "eager"

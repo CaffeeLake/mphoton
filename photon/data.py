@@ -251,13 +251,18 @@ class ChatDataset(Dataset):
                 torch.from_numpy(self.masks[i][j].astype(np.bool_)))
 
 
+FAR_CORPORA_PREFIX = ("retrieval_",)      # records whose answers depend on far context
+
+
 class MixedDataset(Dataset):
-    """Plain text (mask = all ones) and chat records side by side; items are (ids, mask)."""
+    """Plain text (mask = all ones) and chat records side by side; items are (ids, mask).
+    ``needs_far(idx)`` tells whether the record comes from a far-context corpus."""
 
     def __init__(self, text_names: list[str], chat_names: list[str], seq_len: int, meta_context: int,
                  chat_fraction: float = 0.5, seed: int = 0):
         self.text = PackedDataset(text_names, seq_len, meta_context, seed=seed) if text_names else None
         self.chat = ChatDataset(chat_names, seq_len, meta_context, seed=seed) if chat_names else None
+        self.chat_far = [n.startswith(FAR_CORPORA_PREFIX) for n in chat_names]
         n_text = len(self.text) if self.text else 0
         n_chat = len(self.chat) if self.chat else 0
         if self.text and self.chat:
@@ -272,17 +277,22 @@ class MixedDataset(Dataset):
     def __len__(self):
         return len(self.items)
 
+    def needs_far(self, k) -> bool:
+        kind, i = self.items[k]
+        return kind == "c" and self.chat_far[self.chat.index[i][0]]
+
     def __getitem__(self, k):
         kind, i = self.items[k]
         if kind == "t":
             ids = self.text[i]
-            return ids, torch.ones_like(ids, dtype=torch.bool)
-        return self.chat[i]
+            return ids, torch.ones_like(ids, dtype=torch.bool), torch.tensor(False)
+        ids, mask = self.chat[i]
+        return ids, mask, torch.tensor(self.needs_far(k))
 
 
 def collate_masked(batch):
-    ids, masks = zip(*batch)
-    return torch.stack(ids, 0), torch.stack(masks, 0)
+    ids, masks, far = zip(*batch)
+    return torch.stack(ids, 0), torch.stack(masks, 0), torch.stack(far, 0)
 
 
 # ----------------------------------------------------------------------------- long documents
@@ -378,7 +388,7 @@ class MixedTeacherDataset(Dataset):
         return len(self.base)
 
     def __getitem__(self, idx):
-        ids, mask = self.base[idx]
+        ids, mask, far = self.base[idx]
         kind, i = self.base.items[idx]
         t_ids = torch.zeros(self.seq_len, self.k, dtype=torch.long)
         t_lp = torch.full((self.seq_len, self.k), -1e4)                     # exp -> 0: no contribution
@@ -386,9 +396,9 @@ class MixedTeacherDataset(Dataset):
             src, j = self.base.chat.index[i]
             if src in self.teachers:
                 t_ids, t_lp = self.teachers[src][j]
-        return ids, mask, t_ids, t_lp
+        return ids, mask, far, t_ids, t_lp
 
 
 def collate_teacher(batch):
-    ids, masks, tids, tlps = zip(*batch)
-    return torch.stack(ids), torch.stack(masks), torch.stack(tids), torch.stack(tlps)
+    ids, masks, far, tids, tlps = zip(*batch)
+    return torch.stack(ids), torch.stack(masks), torch.stack(far), torch.stack(tids), torch.stack(tlps)

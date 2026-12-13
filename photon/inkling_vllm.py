@@ -72,7 +72,8 @@ class InklingVLLMBackbone(Backbone):
                  gpu_memory_utilization: float | None = None, max_num_seqs: int = 64,
                  kv_headroom_gib: float = 6.0, enforce_eager: bool = False,
                  kv_cache_memory_bytes: int | None = None, block_size: int | None = None,
-                 lora_path: str | None = None, max_lora_rank: int = 64):
+                 lora_path: str | None = None, max_lora_rank: int = 64, kvmem_state: dict | None = None,
+                 kv_slots: int = 0, kv_rank: int = 256, kv_mass: float = 16.0, kv_latent_dim: int = 1024):
         super().__init__()
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         _patch_prompt_embeds_refusal()
@@ -112,6 +113,19 @@ class InklingVLLMBackbone(Backbone):
         self.model_dtype = self.text.embed_tokens.weight.dtype
         self.temperature = 0.0
         self.kv_cfg = self.llm.llm_engine.engine_core.engine_core.scheduler.kv_cache_config
+        self.kvmem = None
+        if kv_slots > 0:
+            from . import kvmem as K, vllm_kvmem as VK
+            tc = self.llm.llm_engine.model_config.hf_config.text_config
+            self.kvmem = K.KVMemProjector(kv_latent_dim, tc.num_hidden_layers, tc.num_key_value_heads,
+                                          tc.num_attention_heads, tc.head_dim, slots=kv_slots, mass=kv_mass, rank=kv_rank).cuda()
+            if kvmem_state:
+                self.kvmem.load_state_dict({k: v.float() for k, v in kvmem_state.items()})
+            runner = self.llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.model_runner
+            VK.install(runner)
+            VK.set_spec(tc.num_hidden_layers, tc.num_key_value_heads, tc.num_attention_heads, tc.head_dim, kv_slots,
+                        torch.device("cuda"), self.model_dtype)
+            self.vllm_kvmem = VK
 
     # -- embeddings ---------------------------------------------------------
     # NOTE: adapters trained with `encoder_layers > 0` (mid-layer X^(0)) need the HF backbone for
@@ -125,6 +139,17 @@ class InklingVLLMBackbone(Backbone):
 
     def decoder_embed_scale(self):
         return self.text.embed_norm.weight.detach().float().cpu()
+
+    @torch.no_grad()
+    def kvmem_rows(self, latent: torch.Tensor):
+        """Per-request slot rows (K (L, n_kv, S, hd), V, bias (L, H, S)) for one sequence's level-1 latent (D,)."""
+        if self.kvmem is None:
+            return None
+        Ks, Vs, Bs = [], [], []
+        for l in range(self.kvmem.n_layers):
+            k, v, b = self.kvmem.layer_kv(latent[None].float().cuda(), l)
+            Ks.append(k[0]); Vs.append(v[0]); Bs.append(b)
+        return torch.stack(Ks), torch.stack(Vs), torch.stack(Bs)
 
     # -- chunk generation ---------------------------------------------------
     def sampling(self, n_new: int):

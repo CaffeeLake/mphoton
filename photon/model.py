@@ -44,6 +44,8 @@ class PhotonOutput:
     mem_per_lag: dict[int, torch.Tensor] = field(default_factory=dict)
     cf_loss: torch.Tensor | None = None
     kl_loss: torch.Tensor | None = None
+    anchor_loss: torch.Tensor | None = None
+    rank_loss: torch.Tensor | None = None
 
 
 @dataclass
@@ -187,7 +189,8 @@ class PhotonModel(nn.Module):
     # --------------------------------------------------------------- training
     def forward(self, input_ids: torch.Tensor, return_logits: bool = False,
                 window_fraction: float = 1.0, generator: torch.Generator | None = None,
-                loss_mask: torch.Tensor | None = None, teacher: tuple[torch.Tensor, torch.Tensor] | None = None) -> PhotonOutput:
+                loss_mask: torch.Tensor | None = None, teacher: tuple[torch.Tensor, torch.Tensor] | None = None,
+                needs_far: torch.Tensor | None = None) -> PhotonOutput:
         """Teacher-forced forward over (B, T) tokens, T a multiple of prod(C).
 
         Every token is predicted from the hierarchy (the first token of each
@@ -201,6 +204,9 @@ class PhotonModel(nn.Module):
 
         ``teacher`` = (top-k token ids (B, T, k), their log-probs (B, T, k)) of the full-context vanilla
         model for the same tokens, used by the KL term when ``cfg.kl_weight > 0``.
+
+        ``needs_far`` (B,) 0/1: sequences whose supervised tokens depend on far context (retrieval
+        records); used by the KV-slot ranking loss as positives.
 
         ``window_fraction < 1`` runs the token decoder on a random subset of the
         level-1 windows only (the hierarchy above is still computed for the
@@ -285,7 +291,16 @@ class PhotonModel(nn.Module):
                     lat_cf = lat_cf[keep]
                 lat = torch.cat([lat, lat_cf], 0)
             memory = self.backbone.kv_slots_for(lat)
-        hidden = self.backbone.decode(windows, memory=memory)
+        cap = None
+        if memory is not None and self.training and (getattr(cfg, "kv_anchor", 0.0) > 0 or getattr(cfg, "kv_rank_weight", 0.0) > 0):
+            from . import kvmem
+            cap = kvmem.Capture(); kvmem.set_capture(cap)
+        try:
+            hidden = self.backbone.decode(windows, memory=memory)
+        finally:
+            if cap is not None:
+                from . import kvmem
+                kvmem.set_capture(None)
         pred = hidden[:, R1 - 1: R1 + C1 - 1, :]                            # predicts the C1 chunk tokens
         logits = self.backbone.logits(pred)                                 # (N[+N], C1, V) fp32
         V = logits.shape[-1]
@@ -312,15 +327,33 @@ class PhotonModel(nn.Module):
             t_p = t_lp.float().exp()
             kl_tok = (t_p * (t_lp.float() - s_lp)).sum(-1)                  # KL over the teacher's top-k support
             kl_loss = (kl_tok * mw).sum() / mw.sum().clamp_min(1.0)
+        anchor_loss = logits.new_zeros(()); rank_loss = logits.new_zeros(())
+        if cap is not None:
+            from . import kvmem
+            # the capture holds all windows incl. counterfactual copies; use the true ones only
+            if getattr(cfg, "kv_anchor", 0.0) > 0 and cap.kv_mean:
+                cap_true = kvmem.Capture()
+                cap_true.kv_mean = {l: (mk[:n_true], mv[:n_true]) for l, (mk, mv) in cap.kv_mean.items()}
+                anchor_loss = self.backbone.kvmem.anchor_loss(lat[:n_true], cap_true)
+            if getattr(cfg, "kv_rank_weight", 0.0) > 0 and cap.slot_mass and needs_far is not None:
+                M1 = T // C1
+                win_target = needs_far.to(windows.device).float()[:, None].expand(B, M1).reshape(-1)
+                if keep is not None:
+                    win_target = win_target[keep]
+                if mask is not None:                       # only windows with supervised tokens count as positives
+                    win_target = win_target * mask.any(1).float()
+                cap.slot_mass = {l: m[:n_true] for l, m in cap.slot_mass.items()}
+                rank_loss = kvmem.ranking_loss(cap, win_target)
         if return_logits:
             logits = logits[:n_true].view(B, T, -1)
         rec_loss = sum(rec.values()) if rec else logits.new_zeros(())
         mem_loss = (sum(mem.values()) / len(mem)) if mem else logits.new_zeros(())
         loss = (token_loss + cfg.alpha * rec_loss + cfg.beta * mem_loss
-                + getattr(cfg, "cf_gamma", 0.0) * cf_loss + getattr(cfg, "kl_weight", 0.0) * kl_loss)
+                + getattr(cfg, "cf_gamma", 0.0) * cf_loss + getattr(cfg, "kl_weight", 0.0) * kl_loss
+                + getattr(cfg, "kv_anchor", 0.0) * anchor_loss + getattr(cfg, "kv_rank_weight", 0.0) * rank_loss)
         return PhotonOutput(loss=loss, token_loss=token_loss, rec_loss=rec_loss, rec_per_level=rec,
                             logits=logits if return_logits else None, mem_loss=mem_loss, mem_per_lag=mem,
-                            cf_loss=cf_loss, kl_loss=kl_loss)
+                            cf_loss=cf_loss, kl_loss=kl_loss, anchor_loss=anchor_loss, rank_loss=rank_loss)
 
     # ------------------------------------------------------------- generation
     @torch.no_grad()

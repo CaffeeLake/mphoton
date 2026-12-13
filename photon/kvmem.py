@@ -40,6 +40,24 @@ def current_slots():
     return getattr(_state, "slots", None)
 
 
+class Capture:
+    """Side channel filled by the attention function during one forward (training-time diagnostics /
+    losses): per physical layer, the real token K/V means of each window and the attention mass the
+    window's queries put on each memory slot."""
+
+    def __init__(self):
+        self.kv_mean: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}     # l -> (N, n_kv, hd) x2
+        self.slot_mass: dict[int, torch.Tensor] = {}                        # l -> (N, H, Q, S)
+
+
+def set_capture(cap: "Capture | None"):
+    _state.capture = cap
+
+
+def current_capture():
+    return getattr(_state, "capture", None)
+
+
 @contextlib.contextmanager
 def inject(slots: "MemorySlots | None"):
     """Make ``slots`` visible to the attention function. With activation checkpointing the layer forward
@@ -115,6 +133,13 @@ def photon_kvmem_attention(module, query, key, value, attention_mask, scaling, d
     out = torch.matmul(w[..., :n_real], v)
     if extra is not None:
         out = out + torch.matmul(w[..., n_real:], mv)
+    cap = current_capture()
+    if cap is not None and hasattr(module, "layer_idx") and query.dim() == 4:
+        l = module.layer_idx
+        if l not in cap.kv_mean:                       # first pass of a loop layer; (N, n_kv, hd) over the window's tokens
+            cap.kv_mean[l] = (key.detach().float().mean(2), value.detach().float().mean(2))
+        if extra is not None and l not in cap.slot_mass:
+            cap.slot_mass[l] = w[..., n_real:].float()
     return out.transpose(1, 2).contiguous(), w
 
 
@@ -162,3 +187,30 @@ class KVMemProjector(nn.Module):
 
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+    def anchor_loss(self, latent: torch.Tensor, cap: "Capture") -> torch.Tensor:
+        """(a) pull the *first* slot of every layer towards the mean real K/V of the window's own chunk
+        tokens (cosine distance), so the slot starts out as "the average key/value of a chunk", a thing
+        frozen attention already reads. Lux showed this needs no training to be attended to; here it
+        anchors the learned slots in the right subspace while the remaining slots stay free."""
+        losses = []
+        for l, (mk, mv) in cap.kv_mean.items():
+            k, v, _ = self.layer_kv(latent, l)
+            losses.append(1.0 - F.cosine_similarity(k[:, :, 0].float(), mk, dim=-1).mean())
+            losses.append(1.0 - F.cosine_similarity(v[:, :, 0].float(), mv, dim=-1).mean())
+        return torch.stack(losses).mean() if losses else latent.new_zeros(())
+
+
+def ranking_loss(cap: "Capture", target: torch.Tensor, slot: int = 0) -> torch.Tensor:
+    """(b) far-query ranking: given per-window attention mass on the memory slots (N, H, Q, S) and a
+    (N,) 0/1 target saying which windows hold a latent that *contains* content the window needs
+    (e.g. a retrieval-task answer chunk), maximise the slot mass on positive windows relative to
+    negative ones: a logistic loss on (mass_pos - mass_neg) averaged over layers/heads/queries."""
+    if not cap.slot_mass or target.sum() == 0 or (1 - target).sum() == 0:
+        return target.new_zeros((), dtype=torch.float32)
+    losses = []
+    for l, m in cap.slot_mass.items():
+        s = m[..., slot].mean((1, 2))                               # (N,): mass on the slot, mean over heads/queries
+        pos, neg = s[target.bool()].mean(), s[~target.bool()].mean()
+        losses.append(F.softplus(-(pos - neg) * 10.0))             # want pos > neg; scale so 0.1 mass gap ~ 1 nat
+    return torch.stack(losses).mean()

@@ -90,9 +90,8 @@ class PhotonEngine:
             raise NotImplementedError("adapter uses mid-layer encoder input (encoder_layers > 0); the vLLM backbone "
                                       "cannot compute it - use the HF backbone (eval.py / --photon-backend hf)")
         window = cfg.prefix_lens[0] + cfg.chunk_sizes[0]
-        if getattr(cfg, "kv_slots", 0):
-            raise NotImplementedError("adapter uses KV-level memory slots (kv_slots > 0); vLLM's paged attention has no "
-                                      "hook for extra per-layer K/V - HF backbone only (eval.py / probe_range.py)")
+        kvm = {k[len("kvmem."):]: v for k, v in weights.items() if k.startswith("kvmem.")}
+        weights = {k: v for k, v in weights.items() if not k.startswith("kvmem.")}
         if getattr(cfg, "llm_encoder", False) and getattr(cfg, "llm_encoder_layers", 0):
             raise NotImplementedError("adapter uses a partial-layer LLM encoder (llm_encoder_layers > 0); HF backbone only")
         if getattr(cfg, "llm_encoder", False):
@@ -109,9 +108,12 @@ class PhotonEngine:
             kv_cache_memory_bytes = n_seqs * -(-window // page) * page * per_tok + 256 * 2**20
         backbone = InklingVLLMBackbone(meta["base_model"], max_model_len=max_model_len or max(64, window + 16),
                                        max_num_seqs=max_num_seqs, kv_headroom_gib=kv_headroom_gib,
-                                       enforce_eager=enforce_eager, kv_cache_memory_bytes=kv_cache_memory_bytes,
+                                       enforce_eager=enforce_eager or bool(getattr(cfg, "kv_slots", 0)), kv_cache_memory_bytes=kv_cache_memory_bytes,
                                        block_size=block_size, lora_path=meta.get("lora_path"),
-                                       max_lora_rank=max(16, int(meta.get("lora", {}).get("rank", 16))))
+                                       max_lora_rank=max(16, int(meta.get("lora", {}).get("rank", 16))),
+                                       kvmem_state=kvm or None, kv_slots=getattr(cfg, "kv_slots", 0),
+                                       kv_rank=getattr(cfg, "kv_rank", 256), kv_mass=getattr(cfg, "kv_mass", 16.0),
+                                       kv_latent_dim=cfg.dims[1])
         model = PhotonModel(cfg, backbone)
         missing, unexpected = model.load_state_dict(weights, strict=False)
         assert not unexpected, unexpected[:5]
@@ -185,6 +187,10 @@ class PhotonEngine:
                                  seed=p.seed, stop_token_ids=stops or None, ignore_eos=p.ignore_eos,
                                  skip_special_tokens=False, detokenize=False)
         sub_id = f"{seq.req_id}/c{len(seq.generated) // self.C1}"
+        if getattr(self.backbone, "kvmem", None) is not None:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                rows = self.backbone.kvmem_rows(self.model._cond1(seq.state)[0])
+            self.backbone.vllm_kvmem.register_rows(sub_id, rows)
         self.llm_engine.add_request(sub_id, prompt, sp, lora_request=self.backbone.lora_request)
         seq.sub_id, seq.sub_seen, seq.sub_budget = sub_id, 0, n_new
         self.sub_to_seq[sub_id] = seq.req_id
@@ -231,6 +237,8 @@ class PhotonEngine:
         for seq, new, out in progressed:
             if out.finished:
                 self.sub_to_seq.pop(out.request_id, None)
+                if getattr(self.backbone, "kvmem", None) is not None:
+                    self.backbone.vllm_kvmem.drop_rows(out.request_id)
                 seq.sub_id = None
                 stop_hit = (out.outputs[0].finish_reason == "stop") or (
                     bool(new) and not seq.params.ignore_eos and new[-1] == self.eos_token_id)
