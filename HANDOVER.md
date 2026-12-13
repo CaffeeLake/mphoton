@@ -590,6 +590,29 @@ as a message, within the training budgets tested here.
   repo had. Lux's "far-query block-ranking" objective is noted as the next candidate loss.
 - Not adopted: retrieval / raw re-injection side channels (user: out of scope).
 
+## 3t. Long run at 5000 (12-13 13:37; 2x the data of any previous run, LR still constant)
+
+| | D @3000 (decayed) | long @2500 | **long @5000** |
+|---|---|---|---|
+| valchat_en / valthink_en | 2.727 / 2.257 | 2.753 / 2.413 | **2.707 / 2.226** |
+| range val_en K=128 / 512 / 2048 (8 docs) | 3.573 / 3.572 / 3.575 | 3.579 / 3.555 / 3.555 | 3.511 / 3.463 / 3.469 |
+| long_en 4k: tail / delta | 4.18 / -0.002 | 4.43 / -0.005 | 4.27 / **-0.022** |
+| long_en 8k delta | +0.006 | - | -0.017 |
+| RULER en ALL 4k / 8k | 0.00 | - | 0.00 / 0.00 |
+| mem cos-dist lag 2 / 32 | 0.27 / 0.40 | 0.31 / 0.41 | 0.25 / 0.39 |
+
+(The queue's probe5000 used 4 docs; the 8-doc re-probe above is the comparable one.)
+
+More data keeps improving the *local* numbers slowly (chat loss -0.02 to -0.19 vs D, range curve
+0.1 lower everywhere) and does nothing for far context: the range is flat between K=256 and
+2048 (the K=128 -> 256 step is the previous-chunk effect, present in every run), the ablation
+delta is slightly *negative* (long context hurts by 0.02 nats: with 4096 tokens of history the
+top-level stream has drifted further from what the decoder was trained to read), RULER 0.
+Steps 2500 -> 5000 cost 6 h for -0.046 valchat loss; a 100M-token run would not change the
+far-context picture on this trend. Checkpoint `step5000.pt` kept; the run can be resumed to
+10000 (LR decay from 7000) if a final chat-loss number is wanted, but the long-context question
+is answered: no.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
