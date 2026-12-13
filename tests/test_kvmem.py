@@ -39,3 +39,22 @@ def test_kvmem_identity_then_effect():
         text(input_ids=ids, use_cache=False).last_hidden_state.float().pow(2).mean().backward()
     assert proj.k_up.weight.grad is not None and proj.head_bias.grad is not None
     text.config._attn_implementation = "eager"
+
+
+def test_kvmem_survives_activation_checkpointing():
+    """The slots must still be visible when a checkpointed layer is recomputed in backward."""
+    import torch.utils.checkpoint as cp
+    text = tiny_text_model(); kvmem.register(); text.config._attn_implementation = "photon_kvmem"
+    cfg = text.config
+    proj = kvmem.KVMemProjector(24, cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.num_attention_heads, cfg.head_dim, slots=2, rank=8)
+    for p in proj.v_up.parameters():
+        torch.nn.init.normal_(p, std=0.05)
+    for p in text.parameters():
+        p.requires_grad_(False)
+    text.train(); text.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    ids = torch.randint(0, 97, (2, 10)); latent = torch.randn(2, 24)
+    with kvmem.inject(proj(latent)):
+        h = text(input_ids=ids, use_cache=False).last_hidden_state
+    h.float().pow(2).mean().backward()                  # recompute happens here, outside the block
+    assert proj.k_up.weight.grad is not None
+    kvmem.clear(); text.config._attn_implementation = "eager"

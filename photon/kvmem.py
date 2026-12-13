@@ -39,12 +39,19 @@ def current_slots():
 
 @contextlib.contextmanager
 def inject(slots: "MemorySlots | None"):
-    prev = getattr(_state, "slots", None)
+    """Make ``slots`` visible to the attention function. With activation checkpointing the layer forward
+    is *recomputed during backward*, i.e. after this block has exited; the slots therefore stay set
+    after the block (``sticky``) until the next ``inject`` call or ``clear()`` replaces them. Each
+    training step injects its own slots, so a stale set is never read by a different forward."""
     _state.slots = slots
     try:
         yield
     finally:
-        _state.slots = prev
+        pass                                   # sticky on purpose (see above)
+
+
+def clear():
+    _state.slots = None
 
 
 class MemorySlots:
