@@ -567,6 +567,29 @@ allows. The remaining explanation is capacity on the decoder side of the interfa
 rows into a frozen 24-layer MoE decoder (plus a rank-32 attention LoRA) are read as a key, not
 as a message, within the training budgets tested here.
 
+## 3s. Other public implementations, second pass (12-13)
+
+- **kiyo2010 alpha 1.4** ("improved long context"): one opt-in flag that re-inserts the two Inkling
+  role tokens `<|message_user|><|content_text|>` *before* the 16-row soft prefix in the local window
+  (they were absent after compression). No parameter, loss, data or chunking change since 1.2.2.
+  Evidence: 15 -> 19 / 60 on already-seen LongBench-v2 dev items, 95% CI [-1.7, +16.7] pp; the
+  author disclaims a general gain. Their frozen "research" patch contains the same diagnostics we
+  run (donor prefix from another document, prefix-norm probes) with no published outcomes.
+  Cheap to test in mPHOTON (emit the role tokens before the prefix) - low expected value.
+- **kmizu/photon-plugin** (HF, Qwen/Gemma, frozen weights) and **Altena-Works/Lux** (HF, Qwen3.5
+  and Inkling-2-Mini, frozen weights, large codebase): both compress *K/V per layer* (pooled keys in
+  the real key space, values with a zero-init residual; Lux adds `+log(mass)` and a learned per-head
+  tier bias) rather than feeding a soft prefix; training is KL to the full-context teacher for
+  30-200 steps. Both publish the control that matters: **compressed-only retrieval = 0** (Lux 16K
+  four-arm ablation 0/0/0/0; photon-plugin's Qwen JSON `photon_hit: False` at every length), and
+  every headline number comes from re-injecting raw tokens/KV chosen by a router. Independent
+  confirmation of our 3o/3p/3r finding across three model families and two injection points.
+- Adopted (re-implemented): KV-level injection as a *diagnostic* (`photon/kvmem.py`), because it is
+  the one axis not yet tested here - the slot lives in the space frozen attention already reads,
+  with an explicit mass prior; our attention LoRA is strictly more read-side capacity than either
+  repo had. Lux's "far-query block-ranking" objective is noted as the next candidate loss.
+- Not adopted: retrieval / raw re-injection side channels (user: out of scope).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB

@@ -88,6 +88,11 @@ class PhotonConfig:
     # KL distillation towards the full-context vanilla model: kl_weight * KL(teacher || student) over the
     # teacher's cached top-k next-token distribution (data.py teacher cache); zero = off
     kl_weight: float = 0.0
+    # KV-level memory (photon/kvmem.py): the level-1 latent also becomes `kv_slots` key/value slots in every
+    # attention layer of the frozen LLM (HF backbone only; not servable by vLLM yet). 0 = off.
+    kv_slots: int = 0
+    kv_rank: int = 256
+    kv_mass: float = 16.0
     # top-level context encoder F^(L) = the frozen LLM itself, run over the chunk latents as input
     # embeddings (idea taken from kiyo2010's re-implementation, re-implemented): requires
     # dims[L] == backbone.dim; the latent stream then lives in the LLM's own representation space.

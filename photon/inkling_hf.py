@@ -25,7 +25,8 @@ class InklingHFBackbone(Backbone):
                  dtype: torch.dtype = torch.bfloat16, experts_implementation: str | None = None,
                  activation_checkpointing: bool = True, drop_vision: bool = True,
                  packed_experts: bool = True, use_triton: bool = True, encoder_layers: int = 0,
-                 lora_rank: int = 0, lora_alpha: float | None = None):
+                 lora_rank: int = 0, lora_alpha: float | None = None,
+                 kv_slots: int = 0, kv_rank: int = 256, kv_mass: float = 16.0, kv_latent_dim: int | None = None):
         """``encoder_layers`` > 0 makes ``encoder_embed`` return the hidden state after that many
         pre-loop LLM layers instead of the embedding (richer X^(0) for the hierarchy; costs a
         partial LLM pass over the full sequence at training and prefill time)."""
@@ -48,6 +49,17 @@ class InklingHFBackbone(Backbone):
         model.eval()
         for p in model.parameters():
             p.requires_grad_(False)
+        self.kv_slots = kv_slots
+        self.kvmem = None
+        if kv_slots > 0:
+            from . import kvmem
+            kvmem.register()
+            tc = model.model.language_model.config
+            tc._attn_implementation = "photon_kvmem"
+            self.kvmem = kvmem.KVMemProjector(kv_latent_dim or tc.hidden_size, tc.num_hidden_layers,
+                                              tc.num_key_value_heads, tc.num_attention_heads, tc.head_dim,
+                                              slots=kv_slots, mass=kv_mass, rank=kv_rank).to(device)
+            self.trainable = True
         self.lora_rank = lora_rank
         if lora_rank > 0:
             from .lora import attach_lora, lora_parameters
@@ -67,6 +79,10 @@ class InklingHFBackbone(Backbone):
         self.checkpointing = activation_checkpointing
         if activation_checkpointing:
             self.text.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+
+    def kv_slots_for(self, latent: torch.Tensor):
+        """Memory slots for a batch of windows from their level-1 latent (N, D_1); None when off."""
+        return self.kvmem(latent) if self.kvmem is not None else None
 
     def lora_tensors(self) -> dict:
         from .lora import lora_state_dict
@@ -122,13 +138,15 @@ class InklingHFBackbone(Backbone):
         return self.text.embed_tokens.embed_norm.weight.detach().float().cpu()
 
     # -- parallel -----------------------------------------------------------
-    def decode(self, embeds):
+    def decode(self, embeds, memory=None):
         # checkpointing only engages in train mode; dropout is 0 in this config
+        from . import kvmem
         was_training = self.text.training
         if self.checkpointing and torch.is_grad_enabled():
             self.text.train()
         try:
-            out = self.text(inputs_embeds=embeds.to(self.model_dtype), use_cache=False)
+            with kvmem.inject(memory):
+                out = self.text(inputs_embeds=embeds.to(self.model_dtype), use_cache=False)
         finally:
             self.text.train(was_training)
         return out.last_hidden_state
@@ -141,8 +159,10 @@ class InklingHFBackbone(Backbone):
         from transformers import DynamicCache
         return DynamicCache(config=self.text.config)
 
-    def decode_step(self, embeds, cache):
-        out = self.text(inputs_embeds=embeds.to(self.model_dtype), cache=cache, use_cache=True)
+    def decode_step(self, embeds, cache, memory=None):
+        from . import kvmem
+        with kvmem.inject(memory):
+            out = self.text(inputs_embeds=embeds.to(self.model_dtype), cache=cache, use_cache=True)
         return out.last_hidden_state
 
     def cache_bytes(self, cache):

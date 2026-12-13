@@ -90,6 +90,9 @@ class PhotonEngine:
             raise NotImplementedError("adapter uses mid-layer encoder input (encoder_layers > 0); the vLLM backbone "
                                       "cannot compute it - use the HF backbone (eval.py / --photon-backend hf)")
         window = cfg.prefix_lens[0] + cfg.chunk_sizes[0]
+        if getattr(cfg, "kv_slots", 0):
+            raise NotImplementedError("adapter uses KV-level memory slots (kv_slots > 0); vLLM's paged attention has no "
+                                      "hook for extra per-layer K/V - HF backbone only (eval.py / probe_range.py)")
         if getattr(cfg, "llm_encoder", False) and getattr(cfg, "llm_encoder_layers", 0):
             raise NotImplementedError("adapter uses a partial-layer LLM encoder (llm_encoder_layers > 0); HF backbone only")
         if getattr(cfg, "llm_encoder", False):

@@ -69,13 +69,15 @@ def build(args):
     else:
         from photon.inkling_hf import InklingHFBackbone
         backbone = InklingHFBackbone(MODEL_ID, activation_checkpointing=True, encoder_layers=args.encoder_layers,
-                                     lora_rank=args.lora_rank, lora_alpha=args.lora_alpha)
+                                     lora_rank=args.lora_rank, lora_alpha=args.lora_alpha,
+                                     kv_slots=args.kv_slots, kv_rank=args.kv_rank, kv_mass=args.kv_mass, kv_latent_dim=args.dim)
         cfg = make_config(args, backbone.dim, backbone.enc_dim, backbone.vocab_size)
         cfg.encoder_layers = args.encoder_layers
         cfg.lora_rank, cfg.lora_alpha = args.lora_rank, (args.lora_alpha or args.lora_rank)
         cfg.raw_prefix = args.raw_prefix
         cfg.pos_weight, cfg.pos_tau = args.pos_weight, args.pos_tau
         cfg.cf_gamma, cfg.cf_margin, cfg.kl_weight = args.cf_gamma, args.cf_margin, args.kl_weight
+        cfg.kv_slots, cfg.kv_rank, cfg.kv_mass = args.kv_slots, args.kv_rank, args.kv_mass
         cfg.anneal_prefix = args.anneal_prefix is not None
         cfg.llm_encoder = args.llm_encoder
         cfg.llm_encoder_level, cfg.llm_encoder_layers = args.llm_encoder_level, args.llm_encoder_layers
@@ -87,6 +89,8 @@ def trainable_state(model: PhotonModel) -> dict:
     sd = {k: v for k, v in model.state_dict().items() if not k.startswith("backbone.")}
     if getattr(model.backbone, "lora_rank", 0):
         sd["__lora__"] = model.backbone.lora_tensors()          # PEFT-format dict, checkpoint names
+    if getattr(model.backbone, "kvmem", None) is not None:
+        sd["__kvmem__"] = {k: v.detach().cpu() for k, v in model.backbone.kvmem.state_dict().items()}
     elif model.backbone.trainable:
         sd.update({k: v for k, v in model.state_dict().items() if k.startswith("backbone.")})
     return sd
@@ -133,6 +137,9 @@ def main():
     ap.add_argument("--cf-gamma", type=float, default=0.0, help="counterfactual-negative loss weight (wrong latent must not do as well)")
     ap.add_argument("--cf-margin", type=float, default=1.0)
     ap.add_argument("--kl-weight", type=float, default=0.0, help="KL to the cached full-context teacher (scripts/build_teacher.py)")
+    ap.add_argument("--kv-slots", type=int, default=0, help="KV-level memory slots per layer from the level-1 latent (HF only)")
+    ap.add_argument("--kv-rank", type=int, default=256)
+    ap.add_argument("--kv-mass", type=float, default=16.0)
     ap.add_argument("--raw-prefix", action="store_true", help="curriculum stage 1: prefix = previous chunk embeddings, LoRA only")
     ap.add_argument("--anneal-prefix", default=None,
                     help="curriculum anneal 'START,END': prefix = (1-lam)*raw prev-chunk + lam*converter, lam ramps 0->1 "
@@ -195,6 +202,9 @@ def main():
     if getattr(model.backbone, "lora_rank", 0):
         from photon.lora import lora_parameters
         lora_ids = {id(p) for p in lora_parameters(model.backbone.text)}
+    if getattr(model.backbone, "kvmem", None) is not None:
+        params += [p for p in model.backbone.kvmem.parameters() if id(p) not in {id(q) for q in params}]
+        print(f"KV-memory projector: {model.backbone.kvmem.n_params()/1e6:.1f}M params", flush=True)
     hier = [p for p in params if id(p) not in lora_ids]
     lora_p = [p for p in params if id(p) in lora_ids]
     groups = [{"params": [p for p in hier if p.dim() >= 2], "weight_decay": args.wd, "lr_scale": 1.0},
@@ -208,9 +218,12 @@ def main():
     if args.resume and ck.exists():
         state = torch.load(ck, map_location=device, weights_only=False)
         lora = state["model"].pop("__lora__", None)
+        kvm = state["model"].pop("__kvmem__", None)
         model.load_state_dict(state["model"], strict=False)
         if lora is not None:
             model.backbone.load_lora(lora)
+        if kvm is not None:
+            model.backbone.kvmem.load_state_dict(kvm)
         opt.load_state_dict(state["opt"])
         step = state["step"]
         print(f"resumed at step {step}")

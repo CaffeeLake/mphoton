@@ -36,7 +36,10 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
     cfg = PhotonConfig.load(run / "config.json")
     state = torch.load(run / checkpoint, map_location="cpu", weights_only=False)
     lora = state["model"].pop("__lora__", None)
+    kvm = state["model"].pop("__kvmem__", None)
     weights = {k: v.to(dtype).contiguous() for k, v in state["model"].items() if not k.startswith("backbone.")}
+    if kvm:
+        weights.update({f"kvmem.{k}": v.to(dtype).contiguous() for k, v in kvm.items()})
     save_file(weights, str(out / "adapter.safetensors"), metadata={"format": "pt"})
     # Paths are stored relative to the adapter directory (portable; no machine-specific prefixes).
     base_abs = Path(base_model).resolve()

@@ -61,6 +61,7 @@ class GenState:
     n_units: dict[int, int]                     # units pushed so far at each level (1..L)
     tokens_in_chunk: list[torch.Tensor] = field(default_factory=list)   # open token chunk, (B,) each
     tok_cache: Any = None                       # backbone cache of the open token chunk
+    tok_memory: Any = None                      # KV-level memory slots of the open token chunk (kvmem)
     generated: int = 0
 
     def cache_bytes(self, model: "PhotonModel") -> dict[str, int]:
@@ -273,7 +274,18 @@ class PhotonModel(nn.Module):
             if keep is not None:
                 cf_windows = cf_windows[keep]
             windows = torch.cat([windows, cf_windows], 0)
-        hidden = self.backbone.decode(windows)
+        memory = None
+        if getattr(cfg, "kv_slots", 0) > 0 and not raw_mode:
+            lat = cond1.reshape(-1, cond1.shape[-1])                         # (B*M1, D_1), window order
+            if keep is not None:
+                lat = lat[keep]
+            if cf:
+                lat_cf = cf_cond.reshape(-1, cf_cond.shape[-1])
+                if keep is not None:
+                    lat_cf = lat_cf[keep]
+                lat = torch.cat([lat, lat_cf], 0)
+            memory = self.backbone.kv_slots_for(lat)
+        hidden = self.backbone.decode(windows, memory=memory)
         pred = hidden[:, R1 - 1: R1 + C1 - 1, :]                            # predicts the C1 chunk tokens
         logits = self.backbone.logits(pred)                                 # (N[+N], C1, V) fp32
         V = logits.shape[-1]
@@ -395,7 +407,8 @@ class PhotonModel(nn.Module):
         emb = prefix
         if known.shape[1] > 0:
             emb = torch.cat([prefix, self.backbone.decoder_embed(known).to(prefix.dtype)], dim=1)
-        hidden = self.backbone.decode_step(emb, cache)
+        state.tok_memory = self.backbone.kv_slots_for(self._cond1(state)) if getattr(self.cfg, "kv_slots", 0) > 0 else None
+        hidden = self.backbone.decode_step(emb, cache, memory=state.tok_memory)
         state.tok_cache = cache
         state.tokens_in_chunk = [known[:, i] for i in range(known.shape[1])]
         return self.backbone.logits(hidden[:, -1])
@@ -429,7 +442,8 @@ class PhotonModel(nn.Module):
         state.tokens_in_chunk.append(token)
         state.generated += 1
         if len(state.tokens_in_chunk) < self.C(1):
-            hidden = self.backbone.decode_step(self.backbone.decoder_embed(token[:, None]), state.tok_cache)
+            hidden = self.backbone.decode_step(self.backbone.decoder_embed(token[:, None]), state.tok_cache,
+                                               memory=state.tok_memory)
             return self.backbone.logits(hidden[:, -1])
         return self._close_token_chunk(state)
 

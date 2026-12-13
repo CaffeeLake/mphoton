@@ -45,9 +45,14 @@ class Backbone(nn.Module):
         return 1.0
 
     # --- parallel (training / teacher forcing) ----------------------------
-    def decode(self, embeds: torch.Tensor) -> torch.Tensor:
-        """(N, S, dim) window embeddings -> (N, S, dim) final hidden states."""
+    def decode(self, embeds: torch.Tensor, memory=None) -> torch.Tensor:
+        """(N, S, dim) window embeddings -> (N, S, dim) final hidden states. ``memory``: optional
+        KV-level slots (photon.kvmem.MemorySlots) for backbones that support them."""
         raise NotImplementedError
+
+    def kv_slots_for(self, latent: torch.Tensor):
+        """Memory slots from the level-1 latent, or None (default: no KV memory)."""
+        return None
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """(..., dim) -> (..., V) float32 logits."""
@@ -57,7 +62,7 @@ class Backbone(nn.Module):
     def new_cache(self) -> Any:
         raise NotImplementedError
 
-    def decode_step(self, embeds: torch.Tensor, cache: Any) -> torch.Tensor:
+    def decode_step(self, embeds: torch.Tensor, cache: Any, memory=None) -> torch.Tensor:
         """Append (N, s, dim) to the cached window; return hidden (N, s, dim)."""
         raise NotImplementedError
 
@@ -178,7 +183,7 @@ class ScratchBackbone(Backbone):
     def decoder_embed_scale(self):
         return self.dec_embed.weight.detach().float().pow(2).mean().sqrt().item()
 
-    def decode(self, embeds):
+    def decode(self, embeds, memory=None):
         return self.decoder(embeds)
 
     def logits(self, hidden):
@@ -187,7 +192,7 @@ class ScratchBackbone(Backbone):
     def new_cache(self):
         return self.decoder.new_cache()
 
-    def decode_step(self, embeds, cache):
+    def decode_step(self, embeds, cache, memory=None):
         return self.decoder(embeds, cache)
 
     def cache_bytes(self, cache: KVCache):

@@ -211,6 +211,12 @@ on top of vLLM's own `LLMEngine`.
   sequence's latent must lose by a margin, so the decoder is forced to depend on the latent's
   content); `--kl-weight` (KL to the full-context vanilla model's cached top-k distribution,
   `scripts/build_teacher.py`). None of these change inference.
+- **KV-level memory** (`--kv-slots S`, HF backbone only): besides the soft prefix, the level-1 latent
+  is projected into `S` key/value slots per attention layer of the frozen LLM, with a `log(16)`
+  mass bias and a learned per-head offset (design informed by kmizu/photon-plugin and
+  Altena-Works/Lux, which inject compressed context at the KV level; re-implemented). The
+  hypothesis: a slot that already lives in a layer's K/V space is readable by frozen attention,
+  whereas a soft prefix must be decoded through 24 layers first. Diagnostic; not servable by vLLM.
 - Chat-only training with assistant masks, self-distilled targets, synthetic retrieval tasks.
 
 ## What was learned (summary of HANDOVER 3)
