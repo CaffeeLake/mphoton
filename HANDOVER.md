@@ -628,6 +628,32 @@ K norm 52). It is read as the previous chunk is read - the far-context picture i
 range and zero delta. The learned per-head bias stayed at ~0 (±0.02): the frozen heads neither
 seek nor shun the slot beyond the log(16) prior. S=4 (3000 steps) running, ETA 02:30.
 
+## 3v. KV-level memory, S=4 (`runs/kvmem_kv4`, 3000 steps; 12-13 19:47 -> 12-14 03:30)
+
+| | D | kv1 @800 | **kv4 @3000** |
+|---|---|---|---|
+| valchat_en / valthink_en | 2.727 / 2.257 | 2.898 / 2.530 | **2.719 / 2.247** |
+| diag true / start / shuffled / other (valchat) | 2.72 / 3.43 / 3.35 / 3.67 | - | 2.73 / 3.77 / 3.43 / 3.67 |
+| range val_en K=128 / 256 / 2048 | 3.573 / 3.577 / 3.575 | 3.671 / 3.619 / 3.627 | 3.592 / 3.548 / 3.543 |
+| long_en delta 4k / 8k | -0.002 / +0.006 | -0.000 / - | **+0.024 / +0.018** |
+| RULER (niah_single, multikey, vt @4k) | 0 / 0 / 0 | - | 0 / 0 / 0 |
+| mem cos-dist lag 2 / 32 | 0.27 / 0.40 | 0.45 / 0.49 | 0.23 / 0.36 |
+
+The S=4 run ends where D ends on chat loss (the early kv1 advantage did not compound), and the
+context-ablation delta is **+0.024 / +0.018** - the first positive, consistent (4k and 8k, 16
+docs each) delta of any adapter, i.e. the last 512 tokens are predicted 0.02 nats better with the
+full document than with the last 1024 tokens only. For scale: vanilla's delta is +0.12, and D's
+-0.002; the range probe (8 docs, last 64 tokens) does not resolve it (3.548 -> 3.543). The KV
+slots therefore carry a *measurable but tiny* amount of far content to the decoder; nothing a
+retrieval task can use (RULER 0). The frozen heads still do not seek the slots (head bias ±0.05).
+
+Taken with 3u: the KV injection point is better than the soft prefix at the same budget
+(faster early learning, the only non-zero far-context signal) and is the direction to push if
+the project continues - e.g. slots in the *keys' own* space via a per-layer projector initialised
+from the real K/V statistics of chunk tokens (so the slot starts as "the mean key/value of the
+chunk", which Lux showed frozen attention reads with no training), plus the far-query ranking
+loss. Serving would need a vLLM kernel change (extra K/V rows per layer per sequence).
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
