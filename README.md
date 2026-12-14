@@ -52,17 +52,28 @@ photon/
   engine.py        PhotonEngine: continuous scheduler, one vLLM request per token chunk, hierarchy per sequence
   inkling_format.py Inkling block parser (reasoning / text / tool-call blocks) = vLLM's inkling reasoning+tool parsers
   server.py        OpenAI-compatible HTTP server (/v1/completions, /v1/chat/completions, /v1/responses, streaming)
-  data.py          tokenised packed text (fineweb-edu en + fineweb-2 ja, wikitext)
+  lora.py          LoRA on the LLM's attention projections (HF training, PEFT export for vLLM)
+  kvmem.py         KV-level memory slots (projector, custom attention, anchor / ranking losses) - HF side
+  vllm_kvmem.py    the same slots merged into vLLM's Inkling2 attention (out/lse partition merge)
+  data.py          text, chat (assistant masks, reasoning), retrieval-synthetic and teacher-cache corpora
+  ruler.py, mc.py  RULER-style and multiple-choice long-context task generators
   progress.py      progress bar + ETA lines for every long-running script
-train.py           training loop (WSD schedule, resume)
+train.py           training loop (WSD schedule, resume, all mPHOTON options)
 eval.py            PPL vs vanilla, greedy samples, needle-in-haystack
 bench.py           KV memory + throughput (PF / DE) vanilla vs HierGen vs RecGen
 longeval.py        long-context quality: position-binned loss + context-ablation delta, RULER-style
                    tasks (photon/ruler.py); cached per (task, model, config) in bench_cache/, resumable,
                    `report` compares cached runs without a GPU
-scripts/           smoke / profiling scripts
-tests/             pytest unit tests on a tiny scratch model (CPU)
+scripts/           data builders, queues (`queue_*.sh`: unattended train -> export -> probe -> longeval),
+                   diagnostics (`probe_range.py`: effective range / delta / memory heads; `diag_prefix.py`:
+                   true / start / shuffled / other-document prefix ablation), verification of vLLM paths
+tests/             pytest unit tests (tiny scratch model, tiny Inkling2Loop config, fake engine) - CPU
 ```
+
+Data under `data/cache/` (built by `scripts/build_*.py`, ~1.2 GB, not in git): fineweb-edu/fineweb-2
+text, ultrachat / magpie-sft chat, smoltalk2 and Tengentoppa reasoning SFT, 15k self-distilled
+Inkling turns, 9k synthetic retrieval records, PG-19 / ja-Wikipedia long documents, vanilla
+top-8 teacher distributions for the KL term.
 
 ## Quick start
 
@@ -219,34 +230,43 @@ on top of vLLM's own `LLMEngine`.
   whereas a soft prefix must be decoded through 24 layers first. Diagnostic; not servable by vLLM.
 - Chat-only training with assistant masks, self-distilled targets, synthetic retrieval tasks.
 
-## What was learned (summary of HANDOVER 3)
+## What was learned (summary; details and numbers in HANDOVER 0.1-0.2)
 
-1. The mechanics reproduce: hierarchical prefill, chunk-parallel local decoding, HierGen ==
-   RecGen under consistency, KV independent of context length, 2.4x throughput / 7x less KV at
-   2k-token prompts on the NVFP4 base, a servable adapter format with LoRA.
-2. Converting a *frozen* pretrained decoder did not yield a model that uses context beyond the
-   previous chunk, across every lever tried at ~25M tokens per run: chunk size, prefix width,
-   retrieval-style data, memory loss, attention LoRA, LLM-space latents, prefix curricula.
-   The far content *is* in the latent (memory heads reconstruct chunks 512 tokens back at cosine
-   0.94), and the decoder's loss does not move when it is. The decoder reads an uncompressed
-   previous chunk through a prefix (loss 2.41 vs 3.55) but no learned compressed one.
-3. The paper's recipe trains the decoder from scratch on 134B tokens; the public "converted
-   Inkling" results elsewhere rest on a lexical retrieval side channel, not on the hierarchy
-   (HANDOVER 3m). Both facts are consistent with 2.
-4. Still open at the time of writing: the one-day run (4x data) and the training-signal run.
+1. **The mechanics reproduce and deploy.** Hierarchical prefill, chunk-parallel local decoding,
+   HierGen == RecGen under consistency (unit-tested), KV independent of context length, and on the
+   NVFP4 Inkling-2-Mini through vLLM: 2.4x throughput / 7x less KV / 17x TPM at 2k-token prompts,
+   parity at decode-heavy loads (vLLM step-latency bound), 813 tok/s with 64 concurrent sequences.
+   Adapters (hierarchy + optional attention LoRA + optional KV-memory projector) are served with the
+   base model untouched and still quantised.
+2. **Converting a frozen pretrained decoder did not give a model that uses context beyond the
+   previous chunk**, in 17 training runs covering: chunk size, prefix width, chat / self-distilled /
+   retrieval-style data, a memory loss, attention LoRA (r=32), the LLM itself as context encoder,
+   a prefix curriculum (raw -> compressed, by replacement and by annealing), reshaped training
+   signals (position weights, counterfactual negatives, KL to the full-context model), 2x data,
+   and KV-level injection with 1/2/4/8 slots per layer, anchor and ranking losses.
+   Context-ablation delta stayed at 0.00-0.02 nats (vanilla: +0.12), RULER recall at 0 (vanilla:
+   0.87-0.89), needle 0/3.
+3. **Where the information stops.** The hierarchy carries far content (memory heads reconstruct
+   chunks 512 tokens back at cosine 0.84-0.94, and with the LLM as encoder 0.94); the decoder can
+   be made to *attend* to the latent (ranking loss -> 0) and to *depend* on its identity (a wrong
+   latent costs +9 nats); and it reads an *uncompressed* previous chunk through a prefix almost as
+   well as real context (loss 2.41 vs 3.55). What never happened is reading a *learned compressed*
+   representation, at the embedding level or the K/V level. The paper trains the decoder from
+   scratch on 134B tokens; the public "converted Inkling" needle results elsewhere come from a
+   lexical retrieval side channel (HANDOVER 3m/3s). Both are consistent with 2.
+4. **Of the injection points, K/V slots are the better one** (faster early learning, the only
+   non-zero far-context delta, +0.02 at S=4), and are now servable. Slot count is not the lever
+   (S=8 lost the delta; S=2 running at the time of writing).
 
-## Status (2026-12-12)
+## Status (2026-12-15)
 
-- Core, HF training backbone, vLLM inference backbone, engine, OpenAI-compatible server
-  (chat / completions / Responses, reasoning + tool-call parsing, LoRA, admission control);
-  57 tests.
-- Best adapters so far: `models/mphoton-ink16x4-r16-lora` (LoRA r=32 + memory loss) and
-  `models/mphoton-ink16x4-r16-llmenc` (frozen LLM as F^(2)); chat-val loss 2.70-2.73,
-  previous-chunk context only (HANDOVER 3k/3n). Runs in progress: `runs/long_lora_mem`
-  (10k steps) and `runs/signal_lora` (position weights + counterfactual negatives + KL).
-- Inference (vLLM NVFP4, batch 8): PF 2048/128 — 2.4x throughput, 7.2x less KV, 17x TPM vs
-  vanilla; DE 128/2048 — parity (vLLM step-latency bound); 64 concurrent sequences through the
-  HTTP server: 813 tok/s. PF numbers predate the mixed-prompt fix (HANDOVER 3e) and are to be
-  re-measured.
+- Code: core, HF training backbone (packed NVFP4 experts, JIT dequant), vLLM inference backbone,
+  engine, OpenAI-compatible server (chat / completions / Responses, reasoning + tool-call parsing,
+  LoRA, KV memory, admission control, 16-token KV pages); 60 tests. Long-context evaluation harness
+  with cached, resumable, offline-comparable results.
+- Runs: 17 adapters in `models/` (HANDOVER 0.3). Best chat loss `mphoton-ink16x4-r16-llmenc`
+  (valchat 2.70 vs 2.74 for the plain chat run); best far-context delta `mphoton-kv4` (+0.02).
+- Open: `runs/kvmem_kv2` (last planned run of the KV line). Not planned: more variants without
+  a new idea on the decoder side of the interface (HANDOVER 3y).
 
 Numbers, traps and incidents: `HANDOVER.md`. Plan: `PLANS.md`.
