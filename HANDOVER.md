@@ -829,3 +829,26 @@ do not show a Pareto improvement.
   `(hidden_states, block_states)`; the KV cache has 48 entries after the first
   forward (24 + 2 x 12 loop copies). Treat the whole LLM as an opaque
   `inputs_embeds -> logits` function, never slice it.
+- `pkill -f <pattern>` with a pattern that appears in the calling shell's own command line kills
+  the shell (and everything queued after it). Kill by pid. Happened three times.
+- vLLM mixed prompts: the mask key is `prompt_is_token_ids`; a wrong key is silently ignored and the
+  zero padding rows overwrite the chunk tokens (3e). Regression test in `tests/test_server.py`.
+- vLLM suffixes request ids with `-<hash>`; anything keyed by the caller's id must match by prefix.
+- `enforce_eager=True` + mixed `prompt_embeds` batches -> device-side index assert in vLLM's eager
+  Inkling2 path (3w). Leave piecewise CUDA graphs on; `Inkling2Attention._attention` is already an
+  eager break, so Python-side merges inside it work under graphs.
+- Activation checkpointing recomputes layer forwards on the autograd engine's thread: thread-local
+  state read by a custom attention function is empty there (CheckpointError "different number of
+  tensors"). Use process-global state; also compute per-layer derived tensors *inside* the
+  checkpointed region so forward and recompute save the same tensors (`photon/kvmem.py`).
+- `caching_allocator_warmup` in transformers pre-allocates the full bf16 model size before loading;
+  with the dequantised experts that is 49 GiB on top of the load (2). `inkling_jit.install_packed_loading`
+  disables it.
+- The HF `ALL_MASK_ATTENTION_FUNCTIONS` early-exit checks `_global_mapping`, not the instance mapping
+  that `__setitem__` writes to: a custom attention implementation name must be registered in
+  `_global_mapping` as well or the model silently runs without masks.
+- Self-distillation / teacher-cache throughput through vLLM is KV-pool bound: ~1 MiB per token for
+  this model (12 cache groups, 2 MiB pages); `llm.generate` on a batch waits for the longest answer
+  (25% engine occupancy) - submit continuously through `engine.add_request` / `engine.step`.
+- `datasets` streaming of large parquet datasets intermittently logs `Bad file descriptor` retries
+  on this machine; harmless, but skipping many documents (`skip_docs`) is slow - prefer small corpora.
