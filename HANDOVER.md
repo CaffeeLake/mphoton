@@ -654,6 +654,44 @@ from the real K/V statistics of chunk tokens (so the slot starts as "the mean ke
 chunk", which Lux showed frozen attention reads with no training), plus the far-query ranking
 loss. Serving would need a vLLM kernel change (extra K/V rows per layer per sequence).
 
+## 3w. KV memory with (a) anchor + (b) ranking, served through (c) vLLM (12-14)
+
+**Implementation.** (a) `--kv-anchor`: slot 0 of every layer pulled (cosine) towards the mean real
+K/V of the window's own tokens, captured inside the attention call. (b) `--kv-rank-weight`: the
+decoder's own queries' attention mass on the slots must be higher on windows of far-context
+(retrieval) records than elsewhere (logistic on the mass gap; `needs_far` flag through the data
+path). (c) `photon/vllm_kvmem.py`: the memory slots are a second softmax partition merged into
+vLLM's Inkling2 attention between the FA4 kernel (which exposes `out`/`lse`) and `gate_sink`:
+`lse' = logaddexp(lse, lse_mem)`, outputs re-weighted; per-step slot batch assembled from the
+scheduled request ids (vLLM suffixes caller ids with a hash - matched by prefix); rows registered
+per sub-request by the engine. Verified against the HF path: greedy 24/24 identical tokens, first
+token log-probs within 0.09-0.16 (base-path noise 0.13). Two traps cost most of the day:
+`enforce_eager=True` makes vLLM's eager mixed-prompt_embeds path hit a device-side index assert
+(independent of this module; use piecewise graphs, where `_attention` is already an eager break),
+and the first "verification" only exercised an ad-hoc path, not the engine.
+
+**Result** (`runs/kvmem_abc`, kv4 + anchor 0.5 + rank 0.5, 3000 steps; eval through vLLM):
+
+| | kv4 | **kvabc** |
+|---|---|---|
+| valchat_en / valthink_en | 2.719 / 2.247 | 2.751 / 2.308 |
+| range val_en K=128 / 2048 | 3.592 / 3.543 | 3.650 / 3.613 |
+| long_en delta 4k / 8k | +0.023 / +0.023 | +0.019 / +0.018 |
+| RULER en ALL 4k / 8k | 0.00 / 0.00 | 0.01 / 0.00 (cwe 0.03 / 0.02) |
+| train anchor / rank loss @3000 | - | 0.047 / 0.000 |
+| mem cos-dist lag 2 / 32 | 0.23 / 0.36 | 0.19 / 0.29 |
+
+Both auxiliary losses were driven to ~0 (slot 0 matches the chunk's mean K/V; the retrieval
+windows' queries do put more mass on the slots), and the picture is the same as kv4: delta
++0.02, RULER 0, chat loss marginally worse. The decoder attends to the slots where asked and
+still does not extract what it needs from them. The far-context delta is now reproduced
+through two independent attention implementations (HF eager, vLLM Triton/FA4), so it is real
+and it is 0.02 nats - one sixth of vanilla's, with no retrieval ability.
+
+Status of the servable path: a KV-memory adapter now runs end-to-end in vLLM with the NVFP4
+base packed (adapter dir with `kvmem.*` tensors), at the usual engine throughput; this is the
+first mPHOTON variant with any measurable far-context effect that is also deployable.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
