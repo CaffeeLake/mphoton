@@ -692,6 +692,33 @@ Status of the servable path: a KV-memory adapter now runs end-to-end in vLLM wit
 base packed (adapter dir with `kvmem.*` tensors), at the usual engine throughput; this is the
 first mPHOTON variant with any measurable far-context effect that is also deployable.
 
+## 3x. KV memory S=8 (`runs/kvmem_kv8`, + anchor, 3000 steps; 12-14 15:40 -> 23:53)
+
+| | kv4 | kvabc (S=4) | **kv8** |
+|---|---|---|---|
+| valchat_en / valthink_en | 2.719 / 2.247 | 2.751 / 2.308 | **2.715 / 2.251** |
+| range val_en K=128 / 2048 | 3.592 / 3.543 | 3.650 / 3.613 | 3.584 / 3.566 |
+| long_en delta 4k / 8k | +0.023 / +0.023 | +0.019 / +0.018 | **-0.000 / +0.006** |
+| RULER multikey / vt @4k | 0 / 0 | 0 / 0 | 0 / 0 |
+| RULER ALL 4k / 8k | 0.00 | 0.01 | 0.00 |
+
+Doubling the slots (projector 101M params) matched kv4 on chat loss and *lost* the +0.02 delta
+(0.000 / +0.006); multikey and vt - the tasks where S >= number of candidates for the first time -
+stay at 0. Slot count is not the limiting factor; per the agreed criterion, S=16/32 are not run.
+The far-context signal of the KV line sits at 0-0.02 nats across S=1/4/8 and with/without the
+auxiliary losses: real, reproducible, and too small to matter.
+
+## 3y. Closing assessment of the KV line
+
+Across kv1/kv4/kvabc/kv8 (4 runs, ~30 h): KV-level injection reads the previous chunk slightly
+better than the soft prefix at equal steps and is the only variant with a non-zero far-context
+delta; the frozen decoder attends to the slots when a loss asks it to (rank loss -> 0) and takes
+the chunk's mean K/V when asked (anchor -> 0.05), yet neither moves retrieval off zero nor the
+delta above 0.02. The remaining candidates (late-layer-only slots, per-head attended-key anchors,
+longer training) each add a day and attack the same interface from angles whose precursors
+(bias stayed ~0 per layer; attention mass already steerable; long run flat) argue against them.
+Recommendation: close the verification here and write up.
+
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
 Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
