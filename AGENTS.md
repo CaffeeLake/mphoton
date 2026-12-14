@@ -64,9 +64,24 @@
 - Never have the transformers copy and the vLLM copy of the LLM resident at the
   same time (52 + 20 + 32 neighbour > what is allocatable).
 
+## Queues and GPU discipline
+
+- One GPU, one training process at a time; chain work with `scripts/queue_*.sh` (wait on a pid,
+  then train -> export -> probe -> longeval). Every queue logs to `runs/queue_*.log`.
+- Memory check before any load: `MemAvailable` in `/proc/meminfo` (not `torch.cuda.mem_get_info`).
+- Size vLLM's KV pool explicitly (`kv_cache_memory_bytes`, <= ~48 GiB here); `gpu_memory_utilization`
+  alone under-provisions it on this unified-memory machine.
+- Do not force `enforce_eager=True` for the vLLM backbone: the eager path with mixed
+  `prompt_embeds` batches hits a device-side index assert (HANDOVER 3w). Piecewise graphs work.
+- vLLM suffixes request ids with a hash; match registered ids by prefix (`vllm_kvmem._lookup`).
+- Activation-checkpoint recompute runs on the autograd thread: any state the attention function
+  reads must be process-global, not thread-local (`photon/kvmem.py`).
+
 ## Where things are
 
 - Paper text (HTML dump) lives in the opencode tool-output cache, not in the repo;
   re-fetch `https://arxiv.org/html/2512.20687v2` if needed.
 - Sibling project `../transformers/` has user scripts for Inkling-2-Mini
-  (`chips.py` has a working loader and a batched-experts monkeypatch for decode).
+  (`model_loading.py`, `capture_with_vllm.py`, `benchmark_refusal.py` are the maintained references).
+- External re-implementations read for design (no code reuse): clones under `/tmp/opencode/`
+  (not persistent); findings in HANDOVER 3m / 3s.
