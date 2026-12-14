@@ -27,7 +27,7 @@ import math
 
 import torch
 
-_batch = type("S", (), {"cur": None, "rows": {}, "spec": None})()
+_batch = type("S", (), {"cur": None, "rows": {}, "spec": None, "debug": False, "debug_log": []})()
 # rows: request id -> (K (L, n_kv, S, hd), V, bias (L, H, S)) registered by the engine; spec: shapes/device
 
 
@@ -66,10 +66,19 @@ def set_spec(n_layers, n_kv, n_heads, hd, S, device, dtype):
     _batch.spec = (n_layers, n_kv, n_heads, hd, S, device, dtype)
 
 
+def _lookup(req_id: str):
+    """vLLM may suffix the caller's request id ('<id>-<hash>'); match the registered id as a prefix."""
+    r = _batch.rows.get(req_id)
+    if r is not None:
+        return r
+    base = req_id.rsplit("-", 1)[0]
+    return _batch.rows.get(base)
+
+
 def _build_for(req_ids: list[str]) -> KVMemBatch | None:
     if _batch.spec is None or not _batch.rows:
         return None
-    rows = [_batch.rows.get(r) for r in req_ids]
+    rows = [_lookup(r) for r in req_ids]
     if all(r is None for r in rows):
         return None
     return KVMemBatch.from_rows(rows, *_batch.spec)
@@ -100,13 +109,29 @@ def merge_memory(module, md, q_clipped: torch.Tensor, out: torch.Tensor, lse: to
     R, n_kv, S, hd = K.shape
     H = out.shape[1]
     groups = H // n_kv
-    qsl = md.query_start_loc                                           # (num_reqs + 1,) token offsets per request
-    n_req = qsl.shape[0] - 1
-    # token -> request index for the non-decode tokens
-    tok_req = torch.repeat_interleave(torch.arange(n_req, device=out.device), (qsl[1:] - qsl[:-1]))
-    tok_req = tok_req[num_decode_tokens: num_decode_tokens + out.shape[0]]
+    # token -> request index for the non-decode tokens. Built from the *CPU* copy of query_start_loc
+    # (`query_start_loc_cpu`), not the device tensor: the device copy is written by an async H2D that may
+    # still be in flight when this runs (observed as sporadic index-out-of-bounds asserts), and the CPU
+    # side is what the scheduler produced. Indices are clamped to the rows we have as a last guard.
+    ql = getattr(md, "query_lens_cpu", None)                           # Inkling2AttentionMetadata keeps per-request query lens on CPU
+    if ql is not None and len(ql):
+        lens = torch.as_tensor(ql, dtype=torch.long)
+    else:
+        qsl_cpu = md.query_start_loc.detach().cpu()
+        lens = (qsl_cpu[1:] - qsl_cpu[:-1]).clamp_min(0)
+    if _batch.debug:
+        qsl_dev = md.query_start_loc.detach().cpu()
+        _batch.debug_log.append((lens.tolist(), (qsl_dev[1:] - qsl_dev[:-1]).tolist(), int(out.shape[0]), int(num_decode_tokens)))
+    n_req = min(lens.shape[0], R)
+    tok_req = torch.repeat_interleave(torch.arange(n_req), lens[:n_req].clamp_min(0))
+    tok_req = tok_req[num_decode_tokens: num_decode_tokens + out.shape[0]].to(out.device)
     if tok_req.numel() == 0:
         return
+    if tok_req.numel() < out.shape[0]:              # padded tokens beyond the real ones: no memory
+        out_n = tok_req.numel()
+        out, lse = out[:out_n], lse[:, :out_n]
+        q_clipped = q_clipped[: num_decode_tokens + out_n]
+    tok_req = tok_req.clamp_(0, R - 1)
     Kt = K[tok_req].repeat_interleave(groups, dim=1).to(torch.float32)   # (T', H, S, hd)
     Vt = V[tok_req].repeat_interleave(groups, dim=1).to(torch.float32)
     q = q_clipped[num_decode_tokens: num_decode_tokens + out.shape[0]].to(torch.float32)   # (T', H, hd)
@@ -119,7 +144,7 @@ def merge_memory(module, md, q_clipped: torch.Tensor, out: torch.Tensor, lse: to
     w_real = torch.exp(lse_t - lse_new)[..., None]
     w_mem = torch.exp(lse_mem - lse_new)[..., None]
     out.mul_(w_real).add_(out_mem * w_mem)
-    lse.copy_(lse_new.t())
+    lse.copy_(lse_new.t())            # views into the caller's tensors: in-place writes land in the originals
 
 
 def install(model_runner=None) -> None:
