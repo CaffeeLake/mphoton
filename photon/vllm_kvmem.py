@@ -17,8 +17,11 @@ physical layer, K/V (n_reqs, n_kv, S, hd) and bias (n_reqs, H, S); `md.query_sta
 requests. The engine side (`PhotonEngine`) sets the batch before each `step()` from the sub-requests it
 knows are scheduled; requests without slots get a zero-mass row (bias = -inf).
 
-Scope: vLLM's `Inkling2Attention` only (TP=1), `enforce_eager=True` recommended while this is a
-diagnostic (the merge is a Python op between two kernels).
+Scope: vLLM's `Inkling2Attention` only (TP=1). Works under vLLM's piecewise CUDA graphs because
+`Inkling2Attention._attention` is already marked `eager_break_during_capture` (the merge is a Python op
+between two kernels inside that eager region). Do NOT force `enforce_eager=True`: on this stack the
+eager path with mixed prompt_embeds batches hits a device-side index assert unrelated to this module
+(HANDOVER 3w).
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ import math
 
 import torch
 
-_batch = type("S", (), {"cur": None, "rows": {}, "spec": None, "debug": False, "debug_log": []})()
+_batch = type("S", (), {"cur": None, "rows": {}, "spec": None, "debug": False, "debug_log": [], "bypass_decode": True})()
 # rows: request id -> (K (L, n_kv, S, hd), V, bias (L, H, S)) registered by the engine; spec: shapes/device
 
 
@@ -177,8 +180,8 @@ def install(model_runner=None) -> None:
     orig_fa4 = cls._fa4_attention
 
     def _plan_decode(self, md, num_tokens):
-        if _batch.cur is not None:
-            return 0, 0, 0                       # everything through FA4 (exposes out/lse)
+        if _batch.cur is not None and _batch.bypass_decode:
+            return 0, 0, 0                       # everything through the LSE-exposing path
         return orig_plan(self, md, num_tokens)
 
     def _fa4_attention(self, md, kv_cache, q, rel_logits, out, lse, num_splits, use_scheduler, num_decodes):

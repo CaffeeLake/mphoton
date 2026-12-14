@@ -108,7 +108,7 @@ class PhotonEngine:
             kv_cache_memory_bytes = n_seqs * -(-window // page) * page * per_tok + 256 * 2**20
         backbone = InklingVLLMBackbone(meta["base_model"], max_model_len=max_model_len or max(64, window + 16),
                                        max_num_seqs=max_num_seqs, kv_headroom_gib=kv_headroom_gib,
-                                       enforce_eager=enforce_eager or bool(getattr(cfg, "kv_slots", 0)), kv_cache_memory_bytes=kv_cache_memory_bytes,
+                                       enforce_eager=enforce_eager, kv_cache_memory_bytes=kv_cache_memory_bytes,
                                        block_size=block_size, lora_path=meta.get("lora_path"),
                                        max_lora_rank=max(16, int(meta.get("lora", {}).get("rank", 16))),
                                        kvmem_state=kvm or None, kv_slots=getattr(cfg, "kv_slots", 0),
