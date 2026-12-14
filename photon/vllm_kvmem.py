@@ -124,17 +124,21 @@ def merge_memory(module, md, q_clipped: torch.Tensor, out: torch.Tensor, lse: to
         _batch.debug_log.append((lens.tolist(), (qsl_dev[1:] - qsl_dev[:-1]).tolist(), int(out.shape[0]), int(num_decode_tokens)))
     n_req = min(lens.shape[0], R)
     tok_req = torch.repeat_interleave(torch.arange(n_req), lens[:n_req].clamp_min(0))
-    tok_req = tok_req[num_decode_tokens: num_decode_tokens + out.shape[0]].to(out.device)
+    tok_req = tok_req[num_decode_tokens: num_decode_tokens + out.shape[0]]
     if tok_req.numel() == 0:
         return
     if tok_req.numel() < out.shape[0]:              # padded tokens beyond the real ones: no memory
         out_n = tok_req.numel()
         out, lse = out[:out_n], lse[:, :out_n]
-        q_clipped = q_clipped[: num_decode_tokens + out_n]
-    tok_req = tok_req.clamp_(0, R - 1)
+    if int(tok_req.max()) >= R or int(tok_req.min()) < 0:       # host-side check: never launch an OOB gather
+        return
+    q_clipped = q_clipped[num_decode_tokens: num_decode_tokens + out.shape[0]]
+    if q_clipped.shape[0] != out.shape[0]:
+        return
+    tok_req = tok_req.to(out.device, non_blocking=False)
     Kt = K[tok_req].repeat_interleave(groups, dim=1).to(torch.float32)   # (T', H, S, hd)
     Vt = V[tok_req].repeat_interleave(groups, dim=1).to(torch.float32)
-    q = q_clipped[num_decode_tokens: num_decode_tokens + out.shape[0]].to(torch.float32)   # (T', H, hd)
+    q = q_clipped.to(torch.float32)                                                            # (T', H, hd)
     logits = torch.einsum("thd,thsd->ths", q, Kt) * module.scaling + bias[tok_req]          # (T', H, S)
     lse_mem = torch.logsumexp(logits, dim=-1)                                                # (T', H)
     p = torch.exp(logits - lse_mem[..., None])
