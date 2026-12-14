@@ -3,13 +3,79 @@
 Rule: a later measurement voids an earlier one; keep only live numbers here.
 Narrative of *why* goes to `README.md`, plan/status to `PLANS.md`.
 
-## 0. State (2026-12-12)
+## 0. State (2026-12-15) and how to read this file
 
-Read in this order: 3l (verdict so far), 3p (latest structural test), 3m (what the other public
-re-implementation actually does), 3e (a bug that voided early numbers), 2 (incident), 5 (traps).
-Sections 3a-3p are chronological; a later one supersedes an earlier one where they overlap.
-Running: `runs/long_lora_mem` (paused at 2500 for the signal run, resumable) and
-`runs/signal_lora` (see PLANS). Adapters in `models/`, eval caches in `bench_cache/`.
+**Verdict in one paragraph.** The paper's mechanics are reproduced and deployable on the frozen
+NVFP4 Inkling-2-Mini through vLLM (hierarchical prefill, chunk-parallel decoding, HierGen ==
+RecGen, context-independent KV, 2.4x throughput / 7x less KV at 2k prompts; adapters incl. LoRA
+and KV-memory slots served with the base packed). Converting the *frozen* decoder did not yield
+a model that uses context beyond the previous chunk: across 17 training runs (section 0.1) the
+context-ablation delta is 0.00-0.02 nats (vanilla +0.12) and RULER recall is 0 (vanilla 0.87-0.89).
+The hierarchy demonstrably carries the content (memory heads reconstruct chunks 512 tokens back at
+cosine 0.84-0.94); the decoder reads an uncompressed previous chunk through a prefix (loss 2.41
+vs 3.55) but no learned compressed representation, at the embedding level or at the K/V level,
+with or without an attention LoRA, under 7 different training signals and 2x data.
+
+Read in this order: 0.1 (all runs, one table), 0.2 (decision tree of what was tried and why it
+was dropped), 3y (closing assessment), 3e (a bug that voided early numbers), 2 (incident), 5 (traps).
+Sections 3a-3x are the chronological record; a later one supersedes an earlier one where they
+overlap. Adapters in `models/` (see 0.3), eval caches in `bench_cache/`, run logs in `runs/`.
+
+### 0.1 All training runs (Inkling-2-Mini frozen decoder, C=(16,4) unless stated)
+
+Columns: chat-val token loss (lower better; stage1 is the uncompressed-prefix ceiling), effective
+range = loss on the last 64 val_en tokens with K tokens of context (flat = no far context), delta =
+loss saved on the last 512 tokens of a 4k document by the first 3k tokens (vanilla +0.124),
+mem = cosine distance of the memory heads reconstructing chunks 2 / 32 back (lower = more far
+content in the latent). RULER recall is 0.00 for every run (vanilla 0.87-0.89) and is omitted.
+
+| run | what | step | valchat_en | valthink_en | range K=128 / 2048 | delta 4k | mem cos 2 / 32 | § |
+|---|---|---|---|---|---|---|---|---|
+| ink16x4 | plain text, R=4 (PPL 35.5 en) | 2600 | - | - | 3.550 / 3.538 (r16_chat) | -0.003 | - | 3f/3h |
+| ink8x4 | plain text, C=(8,4), R=8 (PPL 42.8) | 2600 | - | - | - | -0.002 | - | 3f |
+| ink16x4_r16_chat | chat data, R=16 | 3000 | 2.736 | 2.278 | 3.550 / 3.538 | -0.003 | - | 3i |
+| ink16x4_r16_mem | + memory loss (B) | 3000 | 2.765 | 2.344 | 3.568 / 3.564 | -0.002 | 0.31 / 0.42 | 3j |
+| ink16x4_r16_lora | + LoRA r=32 on attention (D) | 3000 | 2.727 | 2.257 | 3.573 / 3.575 | -0.002 | 0.27 / 0.40 | 3k |
+| ink16x4_r16_llmenc | F^(2) = the frozen LLM | 3000 | **2.697** | **2.244** | 3.607 / 3.585 | +0.002 | 0.37 / 0.44 | 3n |
+| stage1_lora | raw prev-chunk prefix, LoRA only (ceiling) | 1000 | 1.705 | 1.448 | 2.409 / 2.407 | 0.000 | - | 3m |
+| stage2_lora | hierarchy, LoRA init from stage 1 | 3000 | 2.753 | 2.304 | 3.575 / 3.565 | 0.000 | 0.31 / 0.42 | 3o |
+| anneal_lora | prefix anneal raw -> converter | 3000 | 3.005 | 2.561 | 3.766 / 3.737 | -0.001 | **0.15 / 0.16** | 3o |
+| i_l1_pre6 | F^(1) = LLM layers 0-5 | 800 | 3.031 | 2.734 | 3.717 / 3.682 | -0.001 | 0.18 / 0.19 | 3p |
+| i_l1_full | F^(1) = whole LLM | 800 | 3.091 | 2.767 | 3.602 / 3.535 | 0.000 | **0.05 / 0.06** | 3p |
+| signal_lora | pos-weight + counterfactual + KL | 3000 | 3.387 | 2.825 | 3.50 / 3.50 | +0.006 | 0.40 / 0.45 | 3r |
+| long_lora_mem | D config, 2x data | 5000 | 2.707 | 2.226 | 3.511 / 3.469 | -0.015 | 0.26 / 0.41 | 3t |
+| kvmem_kv1 | KV slots S=1 | 800 | 2.898 | 2.530 | 3.671 / 3.627 | 0.000 | 0.45 / 0.49 | 3u |
+| kvmem_kv4 | KV slots S=4 | 3000 | 2.719 | 2.247 | 3.592 / 3.543 | **+0.023** | 0.23 / 0.36 | 3v |
+| kvmem_abc | S=4 + anchor + ranking | 3000 | 2.751 | 2.308 | 3.650 / 3.613 | +0.019 | 0.19 / 0.29 | 3w |
+| kvmem_kv8 | S=8 + anchor | 3000 | 2.715 | 2.251 | 3.584 / 3.566 | 0.000 | 0.23 / 0.34 | 3x |
+| kvmem_kv2 | S=2 + anchor (running) | - | - | - | - | - | - | - |
+
+### 0.2 Decision tree
+
+```
+far context not used (3h: delta 0, RULER 0, needle 0/3)
+├─ chunk too coarse?            C=(8,4)            -> worse PPL, delta 0            (3f)   x
+├─ prefix too narrow / data?    R=16, chat+retrieval -> delta 0                    (3i)   x
+├─ latent lacks content?        memory loss        -> content present (cos 0.3-0.4), delta 0 (3j) -> decoder side
+│   └─ latent in wrong space?   F2 = LLM           -> best chat loss, delta 0           (3n)   x
+│       └─ F1 = LLM layers      -> cos 0.94, delta 0                                     (3p)   x
+├─ decoder cannot read prefix?  attention LoRA     -> reads raw prefix (2.41), not compressed (3k/3m)
+│   ├─ transfer by curriculum   stage 2 / anneal   -> LoRA readout does not transfer       (3o)   x
+│   └─ training signal          pos/cf/KL          -> latent-*dependent*, not *reading*    (3r)   x
+├─ not enough data?             2x steps           -> local gain, delta -0.015            (3t)   x
+└─ wrong injection point?       KV-level slots     -> delta +0.02 (first non-zero), RULER 0 (3u-3w)
+    ├─ more slots               S=8                -> delta 0                              (3x)   x
+    └─ fewer slots              S=2                -> running
+```
+
+### 0.3 Adapters (`models/`; each has `photon_config.json`, `adapter.safetensors`, `base` symlink, optional `lora/`)
+
+Servable through `photon.server` / `PhotonEngine` (vLLM, NVFP4 base): `mphoton-ink16x4-s2600`,
+`mphoton-ink8x4-s2600`, `mphoton-ink16x4-r16-chat`, `mphoton-ink16x4-r16-lora` (LoRA),
+`mphoton-ink16x4-r16-llmenc` (hidden-state hook), `mphoton-stage2-lora`, `mphoton-anneal-lora`,
+`mphoton-signal-lora`, `mphoton-long-lora-mem-s5000`, `mphoton-kv1/kv4/kv8/kvabc` (KV memory,
+`photon/vllm_kvmem.py`). HF-only: none exported (enc6 was stopped at 200 steps).
+Best for chat quality: `mphoton-ink16x4-r16-llmenc`; best far-context delta: `mphoton-kv4`.
 
 ## 1. Environment facts (measured)
 
