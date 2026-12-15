@@ -234,8 +234,9 @@ on top of vLLM's own `LLMEngine`.
 
 1. **The mechanics reproduce and deploy.** Hierarchical prefill, chunk-parallel local decoding,
    HierGen == RecGen under consistency (unit-tested), KV independent of context length, and on the
-   NVFP4 Inkling-2-Mini through vLLM: 2.4x throughput / 7x less KV / 17x TPM at 2k-token prompts,
-   parity at decode-heavy loads (vLLM step-latency bound), 813 tok/s with 64 concurrent sequences.
+   NVFP4 Inkling-2-Mini through vLLM: KV per sample flat in prompt length (13-16 MiB vs 236-684),
+   TTFT ~0.25 s, 1.6x throughput at 2k and 4.3x at 16k prompts; 813 tok/s with 64 concurrent
+   sequences through the HTTP server.
    Adapters (hierarchy + optional attention LoRA + optional KV-memory projector) are served with the
    base model untouched and still quantised.
 2. **Converting a frozen pretrained decoder did not give a model that uses context beyond the

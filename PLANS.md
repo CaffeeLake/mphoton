@@ -43,7 +43,8 @@ the plan and its status only. Rewritten 2026-12-15 from the chronological log (h
 - [x] Reviewed external re-implementations (kiyo2010 1.2-1.4, kmizu/photon-plugin, Altena-Works/Lux):
   design only, no code reuse; their long-context numbers rest on raw-token re-injection (HANDOVER 3m/3s).
 - [-] Multiple-choice runs (QuALITY / LongBench-v2): implemented, not scheduled (user).
-- [ ] Re-measure `bench.py` PF rows (taken before the mixed-prompt fix, HANDOVER 3e).
+- [x] `bench.py` rewritten to drive adapters through `PhotonEngine`; re-measured on kv2 (HANDOVER 4).
+- [ ] (next engineering item, if any) fuse / compile the hierarchy update: it is now 40-55 ms per decode step vs 9-17 ms for vLLM.
 
 ## 5. Experiments on the far-context problem (all run; see HANDOVER 0.1 / 0.2)
 
@@ -69,4 +70,5 @@ the plan and its status only. Rewritten 2026-12-15 from the chronological log (h
 
 - [x] README (layout, quick start, deployment, evaluation, additions, learned, status), HANDOVER
   (0.1 table, 0.2 tree, 0.3 adapters, chronological record), AGENTS (conventions), LICENSE.
-- [x] kv2 recorded; docs closed 2026-12-15.
+- [x] kv2 recorded; docs closed 2026-12-15. Adapter README: `models/mphoton-kv2/README.md`
+  (models/ is git-ignored; the README travels with the adapter directory).

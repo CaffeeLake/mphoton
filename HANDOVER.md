@@ -806,40 +806,26 @@ the slots improve next-token prediction a little everywhere in a long document b
 the model an addressable memory. This closes the KV line as planned (HANDOVER 3y) with its best
 point identified and servable (`models/mphoton-kv2`).
 
-## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
+## 4. Inference benchmark `bench.py` (re-measured 12-15 on `mphoton-kv2`; supersedes the 12-07 table)
 
-Token level runs inside vLLM (`photon/inkling_vllm.py`, NVFP4 packed, 17.6 GiB
-weights, `enable_prompt_embeds` with the Inkling2 refusal patched out, mixed
-prompts = R_1 embedding rows + known chunk tokens; one request per chunk).
-KV per sample: vanilla = vLLM's block accounting for prompt+generated (12 groups,
-2 MiB blocks: 6 conv-state groups keep 3 tokens, 5 sliding groups 1023, 1 full);
-mPHOTON = hierarchy caches (F^(2) [+F^(1) in hier], G^(2) window) + one vLLM
-token window of R_1+C_1 = 20 tokens (block granularity: 36 MiB, could be 4x
-smaller with 16-token blocks).
+`bench.py` now drives an *adapter directory* through `PhotonEngine` (the server's path: LoRA, KV
+memory, continuous scheduling) and times the vanilla baseline through the same engine with a KV pool
+sized for full sequences. 16-token KV pages. Numbers in `models/mphoton-kv2/bench.json` and its README.
 
-| regime (prompt/new) | mode | tok/s (batch) | KV GiB/sample | TPM Ktok/s/GiB | hierarchy prefill |
+| regime | mode | tok/s | TTFT | KV MiB/sample | TPM |
 |---|---|---|---|---|---|
-| PF 2048/128 | vanilla | 56.4 | 0.256 | 0.22 | - |
-| PF 2048/128 | RecGen | 133.5 (*) | 0.0357 | 3.74 | 25 ms |
-| PF 2048/128 | HierGen | 134.4 (*) | 0.0378 | 3.55 | 25 ms |
-| DE 128/2048 | vanilla | 131.9 | 0.256 | 0.52 | - |
-| DE 128/2048 | RecGen | 164.9 | 0.0357 | 4.61 | 10 ms |
-| DE 128/2048 | HierGen | 167.6 | 0.0378 | 4.43 | 6 ms |
+| PF 2048/128, b8 | vanilla / RecGen / HierGen | 72.7 / 118.5 / 114.2 | 4.16 / 0.25 / 0.25 s | 236 / 12.8 / 14.9 | 0.31 / 9.5 / 7.9 |
+| DE 128/2048, b8 | vanilla / RecGen / HierGen | 129.5 / 147.4 / 135.0 | 0.42 / 0.27 / 0.25 s | 236 / 12.8 / 14.9 | 0.56 / 11.8 / 9.3 |
+| PF 4k/128, b4 | vanilla / RecGen | 44.1 / 74.3 | 4.2 / 0.5 s | 300 / 13.3 | 0.15 / 5.7 |
+| PF 8k/128, b4 | vanilla / RecGen | 30.2 / 76.3 | 8.0 / 0.24 s | 428 / 14.3 | 0.07 / 5.5 |
+| PF 16k/128, b4 | vanilla / RecGen | 17.6 / 75.5 | 15.2 / 0.28 s | 684 / 16.3 | 0.03 / 4.8 |
 
-(*) measured with the mixed-prompt bug of 3e; the first chunk after the prompt was decoded
-without its known tokens. Timing is unaffected in principle (same request shapes) but re-run
-before quoting. tok/s counts generated tokens over wall time including prefill. PF: 2.4x
-throughput, 7.2x less KV, 17x TPM (the 2048-token LLM prefill is replaced by a
-25 ms hierarchy prefill; the LLM only ever sees 20-token windows). DE: 1.25x -
-the DE run is 128 sequential vLLM requests of 16 decode steps each, so engine
-per-request overhead dominates; a resident engine with in-process chunk
-scheduling would do better. RecGen vs HierGen is a wash in time at L=2 (F^(1) is
-a 4-layer 1024-d model; the difference is 2.2 MB of KV). Outputs of the two
-modes are identical on these prompts.
-
-Caveat: these are efficiency numbers of a model whose quality is far below
-vanilla (section 3). They show the mechanics work and where the time goes; they
-do not show a Pareto improvement.
+Reading: KV per sample is flat in prompt length (hierarchy ~0.25 MiB per 1k tokens on top of a
+constant 12 MiB LLM window); TTFT stays ~0.25 s; throughput 1.1-1.6x at 2k and 4.3x at 16k.
+The 16-token pages cut the window from 36 to 12 MiB (3x; the earlier 66 MiB estimate assumed a
+64-token page). `engine_timing` shows the bottleneck has moved: vLLM step 9-17 ms, Python
+hierarchy update 40-55 ms per step - the DE rows are limited by the hierarchy code, not the LLM.
+The 12-07 PF numbers (taken with the mixed-prompt bug, 3e) are retired.
 
 ## 5. Traps
 
