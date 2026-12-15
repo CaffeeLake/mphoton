@@ -57,7 +57,7 @@ the plan and its status only. Rewritten 2026-12-15 from the chronological log (h
 - [x] 2x data (5000 steps) - local gain only.
 - [x] KV-level slots S=1/4/8 with anchor + ranking losses, served via vLLM - delta +0.02 at S=4,
   0 at S=8; RULER 0 throughout.
-- [~] KV slots S=2 (`runs/kvmem_kv2`, last planned run; ETA 12-15 ~08:30 incl. evaluation).
+- [x] KV slots S=2 - best delta of the project (+0.026 / +0.030, 31/32 docs), RULER 0 (HANDOVER 3z).
 
 ## 6. Not planned (would need a new idea on the decoder side of the interface)
 
@@ -69,4 +69,4 @@ the plan and its status only. Rewritten 2026-12-15 from the chronological log (h
 
 - [x] README (layout, quick start, deployment, evaluation, additions, learned, status), HANDOVER
   (0.1 table, 0.2 tree, 0.3 adapters, chronological record), AGENTS (conventions), LICENSE.
-- [ ] Record kv2; final pass after it.
+- [x] kv2 recorded; docs closed 2026-12-15.

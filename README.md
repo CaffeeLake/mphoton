@@ -239,12 +239,12 @@ on top of vLLM's own `LLMEngine`.
    Adapters (hierarchy + optional attention LoRA + optional KV-memory projector) are served with the
    base model untouched and still quantised.
 2. **Converting a frozen pretrained decoder did not give a model that uses context beyond the
-   previous chunk**, in 17 training runs covering: chunk size, prefix width, chat / self-distilled /
+   previous chunk**, in 18 training runs covering: chunk size, prefix width, chat / self-distilled /
    retrieval-style data, a memory loss, attention LoRA (r=32), the LLM itself as context encoder,
    a prefix curriculum (raw -> compressed, by replacement and by annealing), reshaped training
    signals (position weights, counterfactual negatives, KL to the full-context model), 2x data,
    and KV-level injection with 1/2/4/8 slots per layer, anchor and ranking losses.
-   Context-ablation delta stayed at 0.00-0.02 nats (vanilla: +0.12), RULER recall at 0 (vanilla:
+   Context-ablation delta stayed at 0.00-0.03 nats (vanilla: +0.12), RULER recall at 0 (vanilla:
    0.87-0.89), needle 0/3.
 3. **Where the information stops.** The hierarchy carries far content (memory heads reconstruct
    chunks 512 tokens back at cosine 0.84-0.94, and with the LLM as encoder 0.94); the decoder can
@@ -255,8 +255,10 @@ on top of vLLM's own `LLMEngine`.
    scratch on 134B tokens; the public "converted Inkling" needle results elsewhere come from a
    lexical retrieval side channel (HANDOVER 3m/3s). Both are consistent with 2.
 4. **Of the injection points, K/V slots are the better one** (faster early learning, the only
-   non-zero far-context delta, +0.02 at S=4), and are now servable. Slot count is not the lever
-   (S=8 lost the delta; S=2 running at the time of writing).
+   non-zero far-context delta) and are servable. The slot sweep is non-monotone with the optimum
+   at the low end: S=2 gives +0.026 / +0.030 nats (4k / 8k, positive on 31 of 32 documents, about a
+   quarter of vanilla's +0.12), S=4 +0.023, S=8 ~0. Even at its best this is a small perplexity
+   smoothing over long documents, not an addressable memory (RULER 0).
 
 ## Status (2026-12-15)
 
@@ -264,9 +266,9 @@ on top of vLLM's own `LLMEngine`.
   engine, OpenAI-compatible server (chat / completions / Responses, reasoning + tool-call parsing,
   LoRA, KV memory, admission control, 16-token KV pages); 60 tests. Long-context evaluation harness
   with cached, resumable, offline-comparable results.
-- Runs: 17 adapters in `models/` (HANDOVER 0.3). Best chat loss `mphoton-ink16x4-r16-llmenc`
-  (valchat 2.70 vs 2.74 for the plain chat run); best far-context delta `mphoton-kv4` (+0.02).
-- Open: `runs/kvmem_kv2` (last planned run of the KV line). Not planned: more variants without
-  a new idea on the decoder side of the interface (HANDOVER 3y).
+- Runs: 18 adapters in `models/` (HANDOVER 0.3). Best chat loss `mphoton-ink16x4-r16-llmenc`
+  (valchat 2.70 vs 2.74 for the plain chat run); best far-context delta `mphoton-kv2` (+0.026).
+- All planned experiments are complete. Not planned: more variants without a new idea on the
+  decoder side of the interface (HANDOVER 3y); open engineering item: re-measure `bench.py` PF rows.
 
 Numbers, traps and incidents: `HANDOVER.md`. Plan: `PLANS.md`.

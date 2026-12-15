@@ -9,8 +9,9 @@ Narrative of *why* goes to `README.md`, plan/status to `PLANS.md`.
 NVFP4 Inkling-2-Mini through vLLM (hierarchical prefill, chunk-parallel decoding, HierGen ==
 RecGen, context-independent KV, 2.4x throughput / 7x less KV at 2k prompts; adapters incl. LoRA
 and KV-memory slots served with the base packed). Converting the *frozen* decoder did not yield
-a model that uses context beyond the previous chunk: across 17 training runs (section 0.1) the
-context-ablation delta is 0.00-0.02 nats (vanilla +0.12) and RULER recall is 0 (vanilla 0.87-0.89).
+a model that uses context beyond the previous chunk: across 18 training runs (section 0.1) the
+context-ablation delta is 0.00-0.03 nats (vanilla +0.12; best +0.026 +- 0.004 with 2 K/V memory
+slots per layer, `mphoton-kv2`) and RULER recall is 0 (vanilla 0.87-0.89).
 The hierarchy demonstrably carries the content (memory heads reconstruct chunks 512 tokens back at
 cosine 0.84-0.94); the decoder reads an uncompressed previous chunk through a prefix (loss 2.41
 vs 3.55) but no learned compressed representation, at the embedding level or at the K/V level,
@@ -48,7 +49,7 @@ content in the latent). RULER recall is 0.00 for every run (vanilla 0.87-0.89) a
 | kvmem_kv4 | KV slots S=4 | 3000 | 2.719 | 2.247 | 3.592 / 3.543 | **+0.023** | 0.23 / 0.36 | 3v |
 | kvmem_abc | S=4 + anchor + ranking | 3000 | 2.751 | 2.308 | 3.650 / 3.613 | +0.019 | 0.19 / 0.29 | 3w |
 | kvmem_kv8 | S=8 + anchor | 3000 | 2.715 | 2.251 | 3.584 / 3.566 | 0.000 | 0.23 / 0.34 | 3x |
-| kvmem_kv2 | S=2 + anchor (running) | - | - | - | - | - | - | - |
+| kvmem_kv2 | S=2 + anchor | 3000 | 2.729 | 2.255 | 3.553 / 3.522 | **+0.026** | 0.21 / 0.35 | 3z |
 
 ### 0.2 Decision tree
 
@@ -65,7 +66,7 @@ far context not used (3h: delta 0, RULER 0, needle 0/3)
 ├─ not enough data?             2x steps           -> local gain, delta -0.015            (3t)   x
 └─ wrong injection point?       KV-level slots     -> delta +0.02 (first non-zero), RULER 0 (3u-3w)
     ├─ more slots               S=8                -> delta 0                              (3x)   x
-    └─ fewer slots              S=2                -> running
+    └─ fewer slots              S=2                -> delta +0.026 (best; 15-16/16 docs), RULER 0 (3z)
 ```
 
 ### 0.3 Adapters (`models/`; each has `photon_config.json`, `adapter.safetensors`, `base` symlink, optional `lora/`)
@@ -75,7 +76,8 @@ Servable through `photon.server` / `PhotonEngine` (vLLM, NVFP4 base): `mphoton-i
 `mphoton-ink16x4-r16-llmenc` (hidden-state hook), `mphoton-stage2-lora`, `mphoton-anneal-lora`,
 `mphoton-signal-lora`, `mphoton-long-lora-mem-s5000`, `mphoton-kv1/kv4/kv8/kvabc` (KV memory,
 `photon/vllm_kvmem.py`). HF-only: none exported (enc6 was stopped at 200 steps).
-Best for chat quality: `mphoton-ink16x4-r16-llmenc`; best far-context delta: `mphoton-kv4`.
+`mphoton-kv2` (KV memory, S=2). Best for chat quality: `mphoton-ink16x4-r16-llmenc`; best
+far-context delta: `mphoton-kv2` (+0.026 / +0.030, 31/32 documents).
 
 ## 1. Environment facts (measured)
 
@@ -784,6 +786,25 @@ delta above 0.02. The remaining candidates (late-layer-only slots, per-head atte
 longer training) each add a day and attack the same interface from angles whose precursors
 (bias stayed ~0 per layer; attention mass already steerable; long run flat) argue against them.
 Recommendation: close the verification here and write up.
+
+## 3z. KV memory S=2 (`runs/kvmem_kv2`, + anchor, 3000 steps; 12-15 00:48 -> 08:38)
+
+| | D (soft prefix) | kv2 | kv4 | kv8 |
+|---|---|---|---|---|
+| valchat_en / valthink_en | 2.727 / 2.257 | 2.729 / 2.255 | 2.719 / 2.247 | 2.715 / 2.251 |
+| delta 4k: mean +- se (docs > 0) | -0.003 +- 0.003 (5/16) | **+0.026 +- 0.004 (15/16)** | +0.023 +- 0.006 (13/16) | -0.001 +- 0.003 (7/16) |
+| delta 8k: mean +- se (docs > 0) | +0.006 +- 0.005 (9/16) | **+0.030 +- 0.004 (16/16)** | +0.023 +- 0.004 (14/16) | +0.006 +- 0.004 (11/16) |
+| range val_en K=128 / 2048 | 3.573 / 3.575 | 3.553 / 3.522 | 3.592 / 3.543 | 3.584 / 3.566 |
+| RULER ALL / multikey / vt | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| vanilla delta 4k / 8k | +0.124 +- 0.018 / +0.109 +- 0.013 | | | |
+
+S=2 gives the largest and most consistent far-context delta of the whole project (+0.026 / +0.030,
+positive on 31 of 32 documents, t ~ 7), a fifth to a quarter of vanilla's, with chat loss equal to
+D. The S sweep is therefore non-monotone with the optimum at the low end: 2 > 4 >> 8 ~ 0, i.e.
+*few, strong* slots that the frozen heads cannot dilute are better than many. RULER stays at 0:
+the slots improve next-token prediction a little everywhere in a long document but do not give
+the model an addressable memory. This closes the KV line as planned (HANDOVER 3y) with its best
+point identified and servable (`models/mphoton-kv2`).
 
 ## 4. Inference benchmark `bench.py` (vLLM NVFP4 backbone, batch 8)
 
