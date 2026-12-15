@@ -15,7 +15,11 @@ KV accounting (per sample, end of generation):
 
   .venv/bin/python bench.py --adapter models/mphoton-kv2 --batch 8 --regimes pf,de
   .venv/bin/python bench.py --adapter models/mphoton-kv2 --modes rec --regimes pf4k,pf8k --batch 4
-Results are appended to <adapter>/bench.json (one entry per regime/mode, latest wins in `report`).
+Results are appended to <adapter>/bench.json (one entry per regime/mode/batch; a re-run replaces it).
+
+Timing caveat: vLLM schedules asynchronously (the next forward is on the GPU when `step()` returns),
+so host-side timers (`engine_timing`) overlap GPU work; a device tensor created between steps would
+block on that forward and show up as "hierarchy time" (this inflated the 12-15 morning numbers).
 """
 
 from __future__ import annotations
@@ -116,6 +120,7 @@ def main():
     print("vLLM KV groups (block, bytes/block, layers, window):", eng.backbone.kv_groups()[:2], "...", flush=True)
     out_path = Path(args.adapter) / "bench.json"
     results = json.loads(out_path.read_text()) if out_path.exists() else {}
+    results = {(k if k.count("/") == 2 else f"{k}/b{v['batch']}"): v for k, v in results.items()}   # old key format
     prog = Progress(len(regimes) * len(modes) * args.repeats, label="bench")
     for r in regimes:
         P, N = REGIMES[r]
@@ -132,8 +137,8 @@ def main():
             row = dict(best)
             row.update({"kv_gib_per_sample": gib, "tpm_ktok_s_gib": best["tok_s"] / 1000 / gib,
                         "prompt": P, "new": N, "batch": args.batch, "when": time.strftime("%Y-%m-%d %H:%M")})
-            results[f"{r}/{mode}"] = row
-            print(f"{r}/{mode}: tok/s {row['tok_s']:.1f}  ttft {row['ttft_s']:.2f}s  KV {gib*1024:.1f} MiB/sample  TPM {row['tpm_ktok_s_gib']:.2f}", flush=True)
+            results[f"{r}/{mode}/b{args.batch}"] = row
+            print(f"{r}/{mode}/b{args.batch}: tok/s {row['tok_s']:.1f}  ttft {row['ttft_s']:.2f}s  KV {gib*1024:.1f} MiB/sample  TPM {row['tpm_ktok_s_gib']:.2f}", flush=True)
     print(prog.line(), flush=True)
     out_path.write_text(json.dumps(results, indent=2))
     print("wrote", out_path)
@@ -141,9 +146,9 @@ def main():
 
 
 def report(results: dict):
-    print(f"\n{'regime/mode':>14} | {'tok/s':>7} | {'TTFT s':>7} | {'KV MiB/sample':>13} | {'TPM Ktok/s/GiB':>14}")
-    for k, v in results.items():
-        print(f"{k:>14} | {v['tok_s']:7.1f} | {v['ttft_s']:7.2f} | {v['kv_gib_per_sample']*1024:13.1f} | {v['tpm_ktok_s_gib']:14.2f}")
+    print(f"\n{'regime/mode/batch':>20} | {'tok/s':>7} | {'TTFT s':>7} | {'KV MiB/sample':>13} | {'TPM Ktok/s/GiB':>14}")
+    for k, v in sorted(results.items(), key=lambda kv: (REGIMES[kv[0].split('/')[0]], kv[1]['batch'], kv[0])):
+        print(f"{k:>20} | {v['tok_s']:7.1f} | {v['ttft_s']:7.2f} | {v['kv_gib_per_sample']*1024:13.1f} | {v['tpm_ktok_s_gib']:14.2f}")
 
 
 if __name__ == "__main__":

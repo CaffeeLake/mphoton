@@ -12,6 +12,13 @@ Memory: vLLM's KV cache holds at most ``R_1 + C_1`` tokens per active sequence,
 whatever the prompt length; the context lives in the hierarchy's own caches
 (``GenState``), which are plain torch tensors in this process.
 
+Overlap: vLLM schedules asynchronously (the forward of step N+1 is already on the GPU
+when ``step()`` returns the tokens of step N), so the engine must never synchronise
+with the GPU between steps: generated ids are kept on the host until a chunk closes,
+the per-token hierarchy update is a list append, and the one host<->device round trip
+(the converter prefix handed to vLLM as ``prompt_embeds``) happens once per chunk for
+all sequences that closed a chunk in the same step. ``timing()`` reports host time.
+
   engine = PhotonEngine.from_adapter("models/photon-ink16x4-s1700")
   for req_id, new_ids, finished in engine.run([...]): ...
 """
@@ -152,9 +159,10 @@ class PhotonEngine:
         ids = torch.tensor(prompt_ids, dtype=torch.long, device=self.device)[None]
         with torch.autocast("cuda", dtype=torch.bfloat16):
             state = self.model.init_state(ids, params.mode)
+        state.tokens_in_chunk = [t.cpu() for t in state.tokens_in_chunk]   # engine states keep open-chunk ids on the host
         seq = Seq(req_id=req_id, params=params, state=state, prompt_len=len(prompt_ids))
         self.seqs[req_id] = seq
-        self._start_chunk(seq)
+        self._start_chunks([seq])
         return req_id
 
     def abort(self, req_id: str) -> None:
@@ -163,37 +171,50 @@ class PhotonEngine:
             self.llm_engine.abort_request([seq.sub_id])
             self.sub_to_seq.pop(seq.sub_id, None)
 
-    def _start_chunk(self, seq: Seq) -> None:
-        p = seq.params
-        remaining = p.max_tokens - len(seq.generated)
-        known = self.model.open_chunk_tokens(seq.state)                       # (1, r)
-        n_new = min(self.C1 - known.shape[1], remaining)
-        if n_new <= 0:
-            self._finish(seq, "length")
+    def _start_chunks(self, seqs: list[Seq]) -> None:
+        """Open the next token chunk of every sequence in ``seqs``: one converter pass and one
+        host copy for all of them, then one vLLM request each."""
+        todo: list[tuple[Seq, list[int], int]] = []
+        for seq in seqs:
+            remaining = seq.params.max_tokens - len(seq.generated)
+            known = self.model.open_chunk_tokens(seq.state)[0].tolist()                  # r ids, host
+            n_new = min(self.C1 - len(known), remaining)
+            if n_new <= 0:
+                self._finish(seq, "length")
+            else:
+                todo.append((seq, known, n_new))
+        if not todo:
             return
+        kvmem = getattr(self.backbone, "kvmem", None) is not None
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            prefix = self.model.token_prefix(seq.state)[0].to(self.backbone.model_dtype).cpu()   # (R, dim)
-        r = known.shape[1]
-        embeds = prefix if r == 0 else torch.cat([prefix, torch.zeros(r, prefix.shape[1], dtype=prefix.dtype)], 0)
-        prompt = {"prompt_embeds": embeds, "prompt_token_ids": [0] * self.R1 + known[0].tolist(),
-                  "prompt_is_token_ids": [False] * self.R1 + [True] * r}
-        stops = list(p.stop_token_ids)
-        if not p.ignore_eos and self.eos_token_id is not None and self.eos_token_id not in stops:
-            stops.append(self.eos_token_id)
-        # ignore_eos: suppress EOS inside the chunk (min_tokens), as the lockstep path does, instead of
-        # sampling and ignoring it, which would feed <|content_model_end_sampling|> tokens into the hierarchy
-        sp = self.SamplingParams(max_tokens=n_new, min_tokens=n_new if p.ignore_eos else 0,
-                                 temperature=p.temperature, top_p=p.top_p, top_k=p.top_k,
-                                 seed=p.seed, stop_token_ids=stops or None, ignore_eos=p.ignore_eos,
-                                 skip_special_tokens=False, detokenize=False)
-        sub_id = f"{seq.req_id}/c{len(seq.generated) // self.C1}"
-        if getattr(self.backbone, "kvmem", None) is not None:
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                rows = self.backbone.kvmem_rows(self.model._cond1(seq.state)[0])
-            self.backbone.vllm_kvmem.register_rows(sub_id, rows)
-        self.llm_engine.add_request(sub_id, prompt, sp, lora_request=self.backbone.lora_request)
-        seq.sub_id, seq.sub_seen, seq.sub_budget = sub_id, 0, n_new
-        self.sub_to_seq[sub_id] = seq.req_id
+            cond = torch.cat([self.model._cond1(seq.state) for seq, _, _ in todo], 0)   # (n, D_1)
+            prefix = self.model.converter(1)(cond.unsqueeze(1))[:, 0].to(self.backbone.model_dtype)   # (n, R, dim)
+            rows = self.backbone.kvmem_rows_many(cond) if kvmem else None
+        prefix = prefix.cpu()                                                             # the one sync per chunk
+        for i, (seq, known, n_new) in enumerate(todo):
+            p = seq.params
+            r = len(known)
+            embeds = prefix[i] if r == 0 else torch.cat([prefix[i], torch.zeros(r, prefix.shape[2], dtype=prefix.dtype)], 0)
+            prompt = {"prompt_embeds": embeds, "prompt_token_ids": [0] * self.R1 + known,
+                      "prompt_is_token_ids": [False] * self.R1 + [True] * r}
+            stops = list(p.stop_token_ids)
+            if not p.ignore_eos and self.eos_token_id is not None and self.eos_token_id not in stops:
+                stops.append(self.eos_token_id)
+            # ignore_eos: suppress EOS inside the chunk (min_tokens), as the lockstep path does, instead of
+            # sampling and ignoring it, which would feed <|content_model_end_sampling|> tokens into the hierarchy
+            sp = self.SamplingParams(max_tokens=n_new, min_tokens=n_new if p.ignore_eos else 0,
+                                     temperature=p.temperature, top_p=p.top_p, top_k=p.top_k,
+                                     seed=p.seed, stop_token_ids=stops or None, ignore_eos=p.ignore_eos,
+                                     skip_special_tokens=False, detokenize=False)
+            sub_id = f"{seq.req_id}/c{len(seq.generated) // self.C1}"
+            if rows is not None:
+                self.backbone.vllm_kvmem.register_rows(sub_id, rows[i])
+            self.llm_engine.add_request(sub_id, prompt, sp, lora_request=self.backbone.lora_request)
+            seq.sub_id, seq.sub_seen, seq.sub_budget = sub_id, 0, n_new
+            self.sub_to_seq[sub_id] = seq.req_id
+
+    def _start_chunk(self, seq: Seq) -> None:
+        self._start_chunks([seq])
 
     def _finish(self, seq: Seq, reason: str) -> None:
         seq.finished, seq.finish_reason = True, reason
@@ -228,12 +249,14 @@ class PhotonEngine:
                     seq.t_first = time.time()
                 seq.generated.extend(new)
             progressed.append((seq, new, out))
-        # hierarchy update for every sequence that produced tokens this step, batched where the states agree
+        # hierarchy update for every sequence that produced tokens this step, batched where the states agree.
+        # Ids stay on the host (a device tensor here would wait for the forward vLLM already has in flight).
         todo = [(seq, new) for seq, new, _ in progressed if new]
         if todo:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 self.model.push_tokens_many([s.state for s, _ in todo],
-                                            [torch.tensor(n, dtype=torch.long, device=self.device)[None] for _, n in todo])
+                                            [torch.tensor(n, dtype=torch.long)[None] for _, n in todo])
+        to_start: list[Seq] = []
         for seq, new, out in progressed:
             if out.finished:
                 self.sub_to_seq.pop(out.request_id, None)
@@ -247,7 +270,10 @@ class PhotonEngine:
                 elif len(seq.generated) >= seq.params.max_tokens:
                     self._finish(seq, "length")
                 else:
-                    self._start_chunk(seq)
+                    to_start.append(seq)
+        if to_start:
+            self._start_chunks(to_start)
+        for seq, new, out in progressed:
             if new or seq.finished:
                 events.append((seq.req_id, new, seq.finished))
         self.t_hier += time.time() - t0
@@ -255,6 +281,9 @@ class PhotonEngine:
         return events
 
     def timing(self) -> dict:
+        """Host-side time per step: inside ``llm_engine.step()`` and in the engine's own bookkeeping /
+        hierarchy update. Both overlap the GPU (vLLM's forward of the next step runs meanwhile), so they
+        bound the throughput only when their sum exceeds the GPU time of a step."""
         n = max(1, self.n_steps)
         return {"steps": self.n_steps, "engine_ms_per_step": 1000 * self.t_engine / n,
                 "hierarchy_ms_per_step": 1000 * self.t_hier / n}

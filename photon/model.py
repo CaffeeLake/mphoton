@@ -480,8 +480,18 @@ class PhotonModel(nn.Module):
             return self.backbone.logits(hidden[:, -1])
         return self._close_token_chunk(state)
 
+    def _chunk_ids(self, state: GenState) -> torch.Tensor:
+        """The open chunk's token ids as one (B, n) tensor on the model device. The list may hold CPU
+        tensors (the engine keeps generated ids on the host so that appending a token never synchronises
+        with the GPU); they are moved in one copy here, at chunk close."""
+        toks = state.tokens_in_chunk
+        dev = self.start[0].device
+        if all(t.device == toks[0].device for t in toks):
+            return torch.stack(toks, dim=1).to(dev)
+        return torch.stack([t.to(dev) for t in toks], dim=1)
+
     def _close_token_chunk(self, state: GenState) -> torch.Tensor:
-        ids = torch.stack(state.tokens_in_chunk, dim=1)                     # (B, C1)
+        ids = self._chunk_ids(state)                                        # (B, C1)
         a = self.chunker(1)(self.backbone.encoder_embed(ids))               # (B, D_1)
         self._push_unit(state, 1, a)
         cond1 = self._cond1(state)
@@ -563,12 +573,13 @@ class PhotonModel(nn.Module):
     @torch.no_grad()
     def push_tokens(self, state: GenState, ids: torch.Tensor) -> None:
         """Append generated/consumed token ids (B, n) to the open chunk; every completed chunk is
-        summarised by C^(1) and propagated up the hierarchy (RecGen or HierGen per ``state.mode``)."""
+        summarised by C^(1) and propagated up the hierarchy (RecGen or HierGen per ``state.mode``).
+        ``ids`` may live on the CPU: nothing touches the GPU until a chunk closes."""
         for i in range(ids.shape[1]):
             state.tokens_in_chunk.append(ids[:, i])
             state.generated += 1
             if len(state.tokens_in_chunk) == self.C(1):
-                chunk = torch.stack(state.tokens_in_chunk, 1)
+                chunk = self._chunk_ids(state)
                 state.tokens_in_chunk = []
                 a = self.chunker(1)(self.backbone.encoder_embed(chunk))
                 self._push_unit(state, 1, a)
@@ -644,7 +655,13 @@ class PhotonModel(nn.Module):
         for i, (s, t) in enumerate(zip(states, ids)):
             groups.setdefault(self._signature(s) + (t.shape[1],), []).append(i)
         for idx in groups.values():
-            if len(idx) == 1 or any(not isinstance(c, KVCache) for c in states[idx[0]].enc_caches.values()):
+            s0 = states[idx[0]]
+            if len(s0.tokens_in_chunk) + ids[idx[0]].shape[1] < self.C(1):
+                # no chunk closes for this group: appending is all there is to do (no GPU work, no merge)
+                for i in idx:
+                    self.push_tokens(states[i], ids[i])
+                continue
+            if len(idx) == 1 or any(not isinstance(c, KVCache) for c in s0.enc_caches.values()):
                 for i in idx:
                     self.push_tokens(states[i], ids[i])
                 continue

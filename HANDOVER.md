@@ -806,29 +806,74 @@ the slots improve next-token prediction a little everywhere in a long document b
 the model an addressable memory. This closes the KV line as planned (HANDOVER 3y) with its best
 point identified and servable (`models/mphoton-kv2`).
 
-## 4. Inference benchmark `bench.py` (re-measured 12-15 on `mphoton-kv2`; supersedes the 12-07 table)
+## 4. Inference benchmark `bench.py` (re-measured 12-15 afternoon on `mphoton-kv2`; supersedes everything earlier)
 
-`bench.py` now drives an *adapter directory* through `PhotonEngine` (the server's path: LoRA, KV
-memory, continuous scheduling) and times the vanilla baseline through the same engine with a KV pool
-sized for full sequences. 16-token KV pages. Numbers in `models/mphoton-kv2/bench.json` and its README.
+`bench.py` drives an *adapter directory* through `PhotonEngine` (the server's path: LoRA, KV memory,
+continuous scheduling) and times the vanilla baseline through the same engine with a KV pool sized
+for full sequences. 16-token KV pages. All rows in `models/mphoton-kv2/bench.json`.
 
-| regime | mode | tok/s | TTFT | KV MiB/sample | TPM |
-|---|---|---|---|---|---|
-| PF 2048/128, b8 | vanilla / RecGen / HierGen | 72.7 / 118.5 / 114.2 | 4.16 / 0.25 / 0.25 s | 236 / 12.8 / 14.9 | 0.31 / 9.5 / 7.9 |
-| DE 128/2048, b8 | vanilla / RecGen / HierGen | 129.5 / 147.4 / 135.0 | 0.42 / 0.27 / 0.25 s | 236 / 12.8 / 14.9 | 0.56 / 11.8 / 9.3 |
-| PF 4k/128, b4 | vanilla / RecGen | 44.1 / 74.3 | 4.2 / 0.5 s | 300 / 13.3 | 0.15 / 5.7 |
-| PF 8k/128, b4 | vanilla / RecGen | 30.2 / 76.3 | 8.0 / 0.24 s | 428 / 14.3 | 0.07 / 5.5 |
-| PF 16k/128, b4 | vanilla / RecGen | 17.6 / 75.5 | 15.2 / 0.28 s | 684 / 16.3 | 0.03 / 4.8 |
+| regime (prompt/new) | batch | vanilla tok/s / TTFT / KV | mPHOTON RecGen tok/s / TTFT / KV | speed-up |
+|---|---|---|---|---|
+| PF 2048/128 | 8 | 72 / 4.2 s / 236 MiB | 117 / 0.20 s / 12.8 MiB (HierGen 120) | 1.6x |
+| PF 2048/128 | 32 | 107 / 12.4 s / 236 MiB | **290** / 0.53 s / 12.8 MiB | **2.7x** |
+| DE 128/2048 | 8 | 129 / 0.37 s / 236 MiB | 140 / 0.20 s / 12.8 MiB (HierGen 136) | 1.1x |
+| DE 128/2048 | 32 | 243 / 1.4 s / 236 MiB | **336** / 0.75 s / 12.8 MiB | 1.4x |
+| PF 4k/128 | 4 | 44 / 4.3 s / 300 MiB | 77 / 0.41 s / 13.3 MiB | 1.7x |
+| PF 8k/128 | 4 | 30 / 8.1 s / 428 MiB | 79 / 0.20 s / 14.3 MiB | 2.6x |
+| PF 8k/128 | 16 | 37 / 24.8 s / 428 MiB | **174** / 0.65 s / 14.3 MiB | **4.7x** |
+| PF 16k/128 | 4 | 18 / 15.0 s / 684 MiB | 77 / 0.24 s / 16.3 MiB | 4.3x |
 
-Reading: KV per sample is flat in prompt length (hierarchy ~0.25 MiB per 1k tokens on top of a
-constant 12 MiB LLM window); TTFT stays ~0.25 s; throughput 1.1-1.6x at 2k and 4.3x at 16k.
-The 16-token pages cut the window from 36 to 12 MiB (3x; the earlier 66 MiB estimate assumed a
-64-token page). `engine_timing` shows the bottleneck has moved: vLLM step 9-17 ms, Python
-hierarchy update 40-55 ms per step - the DE rows are limited by the hierarchy code, not the LLM.
-The 12-07 PF numbers (taken with the mixed-prompt bug, 3e) are retired.
+TPM (Ktok/s per GiB of KV): vanilla 0.03-1.05, mPHOTON 4.9-26.9 (x20-170).
+
+Reading. KV per sample is flat in prompt length (hierarchy ~0.25 MiB per 1k tokens on a constant
+12 MiB LLM window; 16-token pages cut the window from 36 to 12 MiB) and TTFT stays 0.2-0.7 s
+where vanilla's prefill grows to 25 s. The throughput ratio grows with batch and prompt length:
+at batch 8 the LLM decode itself is the bottleneck for both (below), at batch 32 / 8k-16k prompts
+mPHOTON is 2.7-4.7x. The 12-07 PF numbers (mixed-prompt bug, 3e) and the 12-15 morning table
+(hidden-sync accounting, below) are retired.
+
+### 4a. Where a decode step goes (12-15, `scripts/profile_engine.py`)
+
+The morning table reported "vLLM step 9-17 ms, hierarchy 40-55 ms" and concluded the Python
+hierarchy update was the bottleneck. That was a measurement artefact: vLLM schedules
+asynchronously (`async_scheduling=True` by default), so when `llm_engine.step()` returns the
+tokens of step N the forward of step N+1 is already on the GPU; the engine then created the new
+token ids as a *device* tensor, and that pageable H2D copy is a stream synchronisation - it waited
+for the whole forward and booked it as hierarchy time. With explicit `cuda.synchronize` after
+`step()`: vLLM host 9.5 ms, GPU wait 52 ms, hierarchy 1.5 ms per step.
+
+Fix (engine, same outputs - see trap): generated ids stay on the host until a chunk closes
+(`GenState.tokens_in_chunk` may hold CPU tensors, `PhotonModel._chunk_ids` moves them in one copy),
+`push_tokens_many` only merges/unmerges states when a chunk actually closes (before: every step
+concatenated every cache for nothing), and all sequences that closed a chunk in the same step
+start their next chunk together (`_start_chunks`: one converter pass, one `kvmem_rows_many`,
+one `.cpu()`). Host-side hierarchy time is now **0.4-0.8 ms/step** at batch 8-32.
+
+Throughput effect: small. Plain vLLM on the same token pattern (16-token prompts + 16 new tokens
+per request, distinct prompts, LoRA, batch 8) runs at 58 ms/step = 130 tok/s - the LLM's MoE decode
+is bandwidth-bound at this batch (identical prompts across the batch run at 34 ms/step because fewer
+distinct experts are read; do not benchmark with repeated prompts). The engine with the soft-prefix
+adapter reaches that floor (131 tok/s); with `mphoton-kv2` it is 118-127 tok/s (run-to-run noise
++-4), i.e. the KV-memory merge (`vllm_kvmem.merge_memory`, fp32 einsums on every token, decode
+planner bypassed) costs 3-7 %. Caching the per-step token->request map to cut its 24 stream syncs
+per step changed nothing (reverted). On this unified-memory machine overlapping host work with the
+GPU does not buy what it would on a discrete GPU: the CPU competes for the same memory bandwidth.
+What does buy throughput is batch: mPHOTON's 13 MiB per sequence lets the LLM decode at batch 32
+or 64 where vanilla's 236-684 MiB per sequence (and its prefill) does not; 813 tok/s was measured
+through the HTTP server at 64 concurrent chats (3t).
 
 ## 5. Traps
 
+- vLLM async scheduling: after `llm_engine.step()` returns, the next forward is already running.
+  Any stream synchronisation between steps (creating a device tensor from a Python list,
+  `.cpu()`, `.item()`) waits for it and gets booked to whatever host timer is running. Keep the
+  engine's per-step work host-only; sync once per chunk at most (`_start_chunks`).
+- Do not validate engine changes by comparing generated tokens across runs: vLLM's batched MoE
+  decode is not run-to-run deterministic here (two identical runs of the same code diverge inside
+  the first chunk under greedy decoding). Compare hierarchy *state* (bit-identical for the
+  CPU-token path) and batched-vs-individual projector outputs (within 1 bf16 ulp) instead.
+- MoE decode speed depends on how many distinct experts the batch touches: a benchmark whose
+  sequences share a prompt runs ~1.7x faster than real traffic. Use distinct prompts.
 - (from the sibling repo) `apply_chat_template(..., return_tensors="pt")` needs
   `return_dict=True`; `reasoning_effort=0.0` shortens but does not remove the
   thinking trace; the answer starts at `<|content_text|>`.

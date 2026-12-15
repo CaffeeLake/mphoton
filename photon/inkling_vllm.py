@@ -143,13 +143,23 @@ class InklingVLLMBackbone(Backbone):
     @torch.no_grad()
     def kvmem_rows(self, latent: torch.Tensor):
         """Per-request slot rows (K (L, n_kv, S, hd), V, bias (L, H, S)) for one sequence's level-1 latent (D,)."""
+        rows = self.kvmem_rows_many(latent[None])
+        return None if rows is None else rows[0]
+
+    @torch.no_grad()
+    def kvmem_rows_many(self, latents: torch.Tensor):
+        """Slot rows for several sequences at once: latents (n, D) -> list of n (K, V, bias) tuples.
+        One projector pass per layer for the whole batch (the engine starts the chunks of all sequences
+        that closed one in the same step together)."""
         if self.kvmem is None:
             return None
+        lat = latents.float().cuda()
         Ks, Vs, Bs = [], [], []
         for l in range(self.kvmem.n_layers):
-            k, v, b = self.kvmem.layer_kv(latent[None].float().cuda(), l)
-            Ks.append(k[0]); Vs.append(v[0]); Bs.append(b)
-        return torch.stack(Ks), torch.stack(Vs), torch.stack(Bs)
+            k, v, b = self.kvmem.layer_kv(lat, l)
+            Ks.append(k); Vs.append(v); Bs.append(b)
+        K = torch.stack(Ks, 1); V = torch.stack(Vs, 1); B = torch.stack(Bs)       # (n, L, n_kv, S, hd), (L, H, S)
+        return [(K[i], V[i], B) for i in range(lat.shape[0])]
 
     # -- chunk generation ---------------------------------------------------
     def sampling(self, n_new: int):

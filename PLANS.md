@@ -44,7 +44,9 @@ the plan and its status only. Rewritten 2026-12-15 from the chronological log (h
   design only, no code reuse; their long-context numbers rest on raw-token re-injection (HANDOVER 3m/3s).
 - [-] Multiple-choice runs (QuALITY / LongBench-v2): implemented, not scheduled (user).
 - [x] `bench.py` rewritten to drive adapters through `PhotonEngine`; re-measured on kv2 (HANDOVER 4).
-- [ ] (next engineering item, if any) fuse / compile the hierarchy update: it is now 40-55 ms per decode step vs 9-17 ms for vLLM.
+- [x] Hierarchy update cost: the 40-55 ms was a hidden-sync artefact of vLLM's async scheduling; real host cost 0.4-0.8 ms/step after
+  keeping ids on the host, merging states only at chunk close and batching chunk starts (HANDOVER 4a). Engine is at the plain-vLLM
+  floor for soft-prefix adapters, 3-7 % below it with KV memory (merge kernel). Throughput lever is batch, not the hierarchy.
 
 ## 5. Experiments on the far-context problem (all run; see HANDOVER 0.1 / 0.2)
 

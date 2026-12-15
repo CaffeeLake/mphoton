@@ -74,6 +74,10 @@
 - Do not force `enforce_eager=True` for the vLLM backbone: the eager path with mixed
   `prompt_embeds` batches hits a device-side index assert (HANDOVER 3w). Piecewise graphs work.
 - vLLM suffixes request ids with a hash; match registered ids by prefix (`vllm_kvmem._lookup`).
+- `PhotonEngine` must not synchronise with the GPU between vLLM steps (async scheduling has the next
+  forward in flight; a device tensor from a Python list is a sync). Ids stay on the host until a chunk
+  closes. Validate engine changes by hierarchy-state equality, not by generated tokens (vLLM's batched
+  decode is not run-to-run deterministic). Benchmark with distinct prompts (MoE expert reuse).
 - Activation-checkpoint recompute runs on the autograd thread: any state the attention function
   reads must be process-global, not thread-local (`photon/kvmem.py`).
 
