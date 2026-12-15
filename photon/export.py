@@ -73,12 +73,20 @@ def export_adapter(run: Path, out: Path, base_model: str = DEFAULT_BASE, link_ba
 
 
 def load_adapter(adapter_dir: str | Path):
-    """-> (PhotonConfig, state_dict (cpu), meta dict with absolute 'base_model')."""
+    """-> (PhotonConfig, state_dict (cpu), meta dict with absolute 'base_model').
+
+    The base checkpoint is found, in order: ``$MPHOTON_BASE_MODEL`` (a directory), then
+    ``photon_config.json["base_model"]`` relative to the adapter directory (usually the ``base``
+    symlink that ``--link-base`` creates; a downloaded adapter has no symlink and needs one of the two)."""
     adapter_dir = Path(adapter_dir)
     meta = json.loads((adapter_dir / "photon_config.json").read_text())
-    base = meta["base_model"]
+    base = os.environ.get("MPHOTON_BASE_MODEL") or meta["base_model"]
     if not os.path.isabs(base):
         base = str((adapter_dir / base).resolve())
+    if not Path(base).is_dir():
+        raise FileNotFoundError(
+            f"base model not found at {base}. Download Uniboshi/Inkling-2-Mini-Uncensored-V1 and either "
+            f"symlink it as {adapter_dir / 'base'} or set MPHOTON_BASE_MODEL=/path/to/it (see the adapter README).")
     meta["base_model"] = base
     cfg = PhotonConfig.from_dict(meta["photon"])
     weights = load_file(str(adapter_dir / "adapter.safetensors"))

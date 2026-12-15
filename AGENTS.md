@@ -81,6 +81,13 @@
 - Activation-checkpoint recompute runs on the autograd thread: any state the attention function
   reads must be process-global, not thread-local (`photon/kvmem.py`).
 
+## Release
+
+- Code: `https://github.com/CaffeeLake/mphoton`; adapter: `Uniboshi/Inkling-2-Mini-Uncensored-V1-mPHOTON-Preview1`
+  (= `models/mphoton-kv2`; its README is the HF model card, front matter included). Never upload the `base`
+  symlink (`hf upload --exclude base`); the base model is downloaded separately and found via the symlink or
+  `MPHOTON_BASE_MODEL` (`photon/export.py:load_adapter`).
+
 ## Where things are
 
 - Paper text (HTML dump) lives in the opencode tool-output cache, not in the repo;

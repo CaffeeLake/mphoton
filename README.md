@@ -75,17 +75,35 @@ text, ultrachat / magpie-sft chat, smoltalk2 and Tengentoppa reasoning SFT, 15k 
 Inkling turns, 9k synthetic retrieval records, PG-19 / ja-Wikipedia long documents, vanilla
 top-8 teacher distributions for the KL term.
 
-## Quick start
+## Quick start: serve the released adapter
+
+Code: <https://github.com/CaffeeLake/mphoton>. Adapter:
+<https://huggingface.co/Uniboshi/Inkling-2-Mini-Uncensored-V1-mPHOTON-Preview1> (= `mphoton-kv2`).
+The base model is downloaded separately; it is never included in an adapter.
 
 ```
+git clone https://github.com/CaffeeLake/mphoton.git && cd mphoton
 uv sync --extra serve --torch-backend=cu130               # pyproject.toml + uv.lock
 .venv/bin/vllm download-kernels                           # flashinfer kernels (not uv-managed)
-.venv/bin/python -m pytest tests -q                       # 26 tests, CPU
+hf download Uniboshi/Inkling-2-Mini-Uncensored-V1 --local-dir ../Inkling-2-Mini-Uncensored-V1   # base, ~19 GB
+hf download Uniboshi/Inkling-2-Mini-Uncensored-V1-mPHOTON-Preview1 --local-dir models/mphoton-kv2
+ln -s ../../../Inkling-2-Mini-Uncensored-V1 models/mphoton-kv2/base   # or: export MPHOTON_BASE_MODEL=/path/to/base
+.venv/bin/python -m photon.server --adapter models/mphoton-kv2 --port 8001 --max-total-tokens 32768
+```
+
+The adapter's model card (`models/mphoton-kv2/README.md`) has the full setup, the architecture,
+quality and speed numbers. ~25 GiB of GPU memory (NVFP4 base in vLLM + adapter + KV pool).
+
+## Quick start: train
+
+```
+.venv/bin/python -m pytest tests -q                       # 60 tests, CPU
 .venv/bin/python scripts/build_data.py                    # ~40M train tokens -> data/cache
 .venv/bin/python train.py --backbone inkling --out runs/ink16x4 --chunks 16,4 --prefix 4,4 \
     --dim 1024 --layers 4 --batch 4 --seq-len 2048 --window-fraction 0.25 --steps 1200
 .venv/bin/python eval.py  --run runs/ink16x4 --ppl --gen --needle
-.venv/bin/python bench.py --run runs/ink16x4 --batch 8 --regimes pf,de
+.venv/bin/python -m photon.export --run runs/ink16x4 --out models/ink16x4 --link-base
+.venv/bin/python bench.py --adapter models/ink16x4 --batch 8 --regimes pf,de
 ```
 
 All of these print `[... 12/400 3.0% | 14.2 s/it | eta 1h32m | done ~04:05]` lines.
